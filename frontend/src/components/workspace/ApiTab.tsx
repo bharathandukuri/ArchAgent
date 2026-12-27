@@ -1,6 +1,6 @@
 import { CopyIcon, DownloadIcon } from "lucide-react"
 
-import { MarkdownPreview } from "@/components/markdown-preview"
+import { HighlightedCodeBlock } from "@/components/code-block"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -77,10 +77,13 @@ export function ApiTab({
           </div>
         </CardHeader>
         <CardContent className="p-4">
-          <MarkdownPreview
-            content={`\`\`\`yaml\n${openapiYaml}\n\`\`\``}
-            compact
-            typesetClassName="typeset-docs max-w-none"
+          <HighlightedCodeBlock
+            code={openapiYaml}
+            language="yaml"
+            filename="openapi.yaml"
+            lineNumbers
+            showCopy={false}
+            contentClassName="max-h-[520px] text-xs"
           />
         </CardContent>
       </Card>

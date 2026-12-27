@@ -176,5 +176,6 @@ describe("Shell, Command Palette, Responsive Workspace, and LiveRunMainView", ()
 
     store.applyEvent({ id: 2, type: "token", stage: "scope", agent: "requirements_analyst", attempt: 1, timestamp: ts, text: '{"summary":"ok"}' })
     expect(await screen.findByText('{"summary":"ok"}')).toBeInTheDocument()
+    expect(screen.getAllByText("Requirements Analyst")).toHaveLength(1)
   })
 })

@@ -33,6 +33,7 @@ export interface WorkspaceChatBodyProps {
   onClearLogs: () => void
   defaultPrompt: string
   hasVersion: boolean
+  hideTrace?: boolean
 }
 
 export function WorkspaceChatBody({
@@ -54,6 +55,7 @@ export function WorkspaceChatBody({
   onClearLogs,
   defaultPrompt,
   hasVersion,
+  hideTrace = false,
 }: WorkspaceChatBodyProps) {
   const snap = useRunStreamSnapshot(streamStore)
   const [customDau, setCustomDau] = React.useState("")
@@ -155,20 +157,22 @@ export function WorkspaceChatBody({
         minRows={2}
       />
 
-      <AgentTracePanel
-        stages={snap.stages}
-        isRunning={effectiveBusy}
-        runStatus={effectiveStatus}
-        progress={snap.stages.length > 0 ? snap.progress : (progress ?? snap.progress)}
-        currentAgent={snap.currentAgent ?? currentAgent}
-        failedAgent={snap.failedAgent ?? failedAgent}
-        errorMessage={snap.errorMessage ?? error}
-        planSteps={snap.planSteps}
-        affectedAgents={snap.affectedAgents}
-        onCancel={onCancelRun}
-        onRetry={onRetryRun}
-        onClear={onClearLogs}
-      />
+      {!hideTrace ? (
+        <AgentTracePanel
+          stages={snap.stages}
+          isRunning={effectiveBusy}
+          runStatus={effectiveStatus}
+          progress={snap.stages.length > 0 ? snap.progress : (progress ?? snap.progress)}
+          currentAgent={snap.currentAgent ?? currentAgent}
+          failedAgent={snap.failedAgent ?? failedAgent}
+          errorMessage={snap.errorMessage ?? error}
+          planSteps={snap.planSteps}
+          affectedAgents={snap.affectedAgents}
+          onCancel={onCancelRun}
+          onRetry={onRetryRun}
+          onClear={onClearLogs}
+        />
+      ) : null}
     </div>
   )
 }

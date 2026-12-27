@@ -1,7 +1,6 @@
 import * as React from "react"
 import { DownloadIcon, FolderTreeIcon } from "lucide-react"
 
-import { Button, buttonVariants } from "@/components/ui/button"
 import {
   CodeBlock,
   CodeBlockActions,
@@ -10,8 +9,10 @@ import {
   CodeBlockHeader,
   CodeBlockLine,
   CodeBlockTitle,
-} from "@/components/ui/code-block"
+} from "@/components/code-block"
+import { Button, buttonVariants } from "@/components/ui/button"
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
+import { ScrollArea } from "@/components/ui/scroll-area"
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { Skeleton } from "@/components/ui/skeleton"
 import { buildFileTree, FileTreeNode } from "@/components/workspace/FileTreeNav"
@@ -152,9 +153,9 @@ export function FilesView({
       </div>
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-[270px_minmax(0,1fr)]">
-        <div className="hidden max-h-[620px] overflow-y-auto rounded-lg border bg-card p-2 md:block">
+        <ScrollArea className="hidden max-h-[620px] rounded-lg border bg-card p-2 md:block">
           {treeContent}
-        </div>
+        </ScrollArea>
 
         <Sheet open={treeSheetOpen} onOpenChange={setTreeSheetOpen}>
           <SheetContent side="left" className="w-[280px] overflow-y-auto p-4">
@@ -166,9 +167,11 @@ export function FilesView({
         </Sheet>
 
         {activeFile ? (
-          <CodeBlock className="max-h-[620px]">
-            <CodeBlockHeader className="border-b pb-2.5">
-              <CodeBlockTitle className="font-mono text-xs">{activeFile.path}</CodeBlockTitle>
+          <CodeBlock className="max-h-[620px] bg-muted/25 dark:bg-muted/15">
+            <CodeBlockHeader className="border-b border-border/60 bg-muted/40 px-3 py-1.5 pt-1.5">
+              <CodeBlockTitle className="font-mono text-xs text-muted-foreground">
+                {activeFile.path}
+              </CodeBlockTitle>
               <CodeBlockActions className="static opacity-100">
                 <CodeBlockCopyButton value={activeFile.content} />
                 <Button
@@ -182,7 +185,7 @@ export function FilesView({
                 </Button>
               </CodeBlockActions>
             </CodeBlockHeader>
-            <CodeBlockContent lineNumbers className="max-h-[560px] text-xs">
+            <CodeBlockContent lineNumbers className="max-h-[560px] text-xs leading-relaxed">
               {highlightedLines.map((line, idx) => (
                 <CodeBlockLine key={idx}>{line}</CodeBlockLine>
               ))}

@@ -1,8 +1,8 @@
 import * as React from "react"
 import { CopyIcon, DownloadIcon } from "lucide-react"
 
+import { HighlightedCodeBlock } from "@/components/code-block"
 import { DiagramCanvas } from "@/components/DiagramCanvas"
-import { MarkdownPreview } from "@/components/markdown-preview"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -91,10 +91,13 @@ export function DataTab({
           </div>
         </CardHeader>
         <CardContent className="p-4">
-          <MarkdownPreview
-            content={`\`\`\`sql\n${sqlDdl}\n\`\`\``}
-            compact
-            typesetClassName="typeset-docs max-w-none"
+          <HighlightedCodeBlock
+            code={sqlDdl}
+            language="sql"
+            filename="schema.sql"
+            lineNumbers
+            showCopy={false}
+            contentClassName="max-h-[520px] text-xs"
           />
         </CardContent>
       </Card>

@@ -81,6 +81,9 @@ export function ProjectWorkspacePage() {
   }
 
   const vNum = c.workspace.version?.version_num ?? 0
+  const showingLiveRun =
+    !c.displayArtifacts ||
+    (c.aiBusy && (c.liveRun?.kind === "generate" || c.liveRun?.kind === "regenerate"))
   const sideProps = {
     streamStore: c.streamStore,
     query: c.aiQuery,
@@ -109,6 +112,7 @@ export function ProjectWorkspacePage() {
     onClearLogs: () => c.streamStore.clear(),
     defaultPrompt: c.workspace.version?.user_prompt ?? c.liveRun?.user_prompt ?? "",
     hasVersion: Boolean(c.workspace.version),
+    hideTrace: showingLiveRun,
   }
 
   return (
