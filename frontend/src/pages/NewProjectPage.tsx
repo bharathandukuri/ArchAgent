@@ -6,14 +6,22 @@ import { StreamLogPanel } from "@/components/StreamLogPanel"
 import { useToast } from "@/components/ToastProvider"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 import { useStreamLogs } from "@/hooks/useStreamLogs"
-import { generateProjectStream } from "@/lib/api"
+import { generateProjectStream, matchProjects, regenerateProjectStream } from "@/lib/api"
 import { DEFAULT_SCALE, EXAMPLE_PROMPTS } from "@/lib/presets"
-import type { ScaleMetrics } from "@/types/arch"
+import type { ProjectMatch, ScaleMetrics } from "@/types/arch"
 
 const DRAFT_PROMPT_KEY = "archagent-draft-prompt"
 
@@ -48,12 +56,15 @@ export function NewProjectPage() {
       // ignore
     }
   }, [prompt])
+
   const [showScale, setShowScale] = React.useState(false)
   const [useScaleOverrides, setUseScaleOverrides] = React.useState(false)
   const [scaleForm, setScaleForm] = React.useState<ScaleMetrics>(DEFAULT_SCALE)
 
   const [generating, setGenerating] = React.useState(false)
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null)
+  const [similarMatch, setSimilarMatch] = React.useState<ProjectMatch | null>(null)
+
   const { stages, applyEvent, clear: clearLogs } = useStreamLogs()
   const abortRef = React.useRef<AbortController | null>(null)
 
@@ -61,25 +72,30 @@ export function NewProjectPage() {
     abortRef.current?.abort()
   }, [])
 
-  const runGeneration = async () => {
+  const executeGeneration = async (targetProjectId?: string) => {
     if (!prompt.trim() || generating) return
     abortRef.current?.abort()
     const controller = new AbortController()
     abortRef.current = controller
 
+    setSimilarMatch(null)
     setGenerating(true)
     setErrorMsg(null)
     clearLogs()
 
     try {
-      const ws = await generateProjectStream(
-        {
-          prompt: prompt.trim(),
-          scale_overrides: useScaleOverrides ? scaleForm : null,
-        },
-        (evt) => applyEvent(evt),
-        controller.signal
-      )
+      const payload = {
+        prompt: prompt.trim(),
+        scale_overrides: useScaleOverrides ? scaleForm : null,
+      }
+      const ws = targetProjectId
+        ? await regenerateProjectStream(
+            targetProjectId,
+            payload,
+            (evt) => applyEvent(evt),
+            controller.signal
+          )
+        : await generateProjectStream(payload, (evt) => applyEvent(evt), controller.signal)
       try {
         window.sessionStorage.removeItem(DRAFT_PROMPT_KEY)
       } catch {
@@ -100,9 +116,23 @@ export function NewProjectPage() {
     }
   }
 
+  const checkMatchesAndGenerate = async () => {
+    if (!prompt.trim() || generating) return
+    try {
+      const matches = await matchProjects(prompt.trim())
+      if (matches.length > 0) {
+        setSimilarMatch(matches[0])
+        return
+      }
+    } catch {
+      // If match endpoint fails, proceed directly to generation
+    }
+    await executeGeneration()
+  }
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    await runGeneration()
+    await checkMatchesAndGenerate()
   }
 
   return (
@@ -140,13 +170,13 @@ export function NewProjectPage() {
             </div>
 
             <div className="space-y-1.5">
-              <Label htmlFor="requirements-prompt">Requirements &amp; Scale Numbers</Label>
+              <Label htmlFor="requirements-prompt">Requirements &amp; Scale Numbers (Optional)</Label>
               <Textarea
                 id="requirements-prompt"
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
                 rows={5}
-                placeholder="Describe the system, users, scale numbers (DAU, RPS, latency SLO, retention)..."
+                placeholder="Describe the application you want to design (numbers are optional—ArchAgent will estimate operations and scale for you)..."
                 className="resize-y text-sm"
               />
             </div>
@@ -168,7 +198,7 @@ export function NewProjectPage() {
                   Optional Scale Overrides
                 </span>
                 <span className="text-muted-foreground">
-                  {useScaleOverrides ? "Active" : "Auto-extracted from prompt"}
+                  {useScaleOverrides ? "Active" : "Auto-estimated from operations"}
                 </span>
               </button>
 
@@ -180,7 +210,7 @@ export function NewProjectPage() {
                       checked={useScaleOverrides}
                       onChange={(e) => setUseScaleOverrides(e.target.checked)}
                     />
-                    Override extracted scale numbers with the values below
+                    Override estimated scale numbers with the values below
                   </label>
 
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -194,64 +224,6 @@ export function NewProjectPage() {
                         value={scaleForm.dau}
                         onChange={(e) =>
                           setScaleForm((s) => ({ ...s, dau: Number(e.target.value) || 1 }))
-                        }
-                        className="h-8 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <Label htmlFor="scale-avg-rps" className="text-xs">
-                        Avg RPS
-                      </Label>
-                      <Input
-                        id="scale-avg-rps"
-                        type="number"
-                        value={scaleForm.avg_rps}
-                        onChange={(e) =>
-                          setScaleForm((s) => ({ ...s, avg_rps: Number(e.target.value) || 1 }))
-                        }
-                        className="h-8 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <Label htmlFor="scale-peak-rps" className="text-xs">
-                        Peak RPS
-                      </Label>
-                      <Input
-                        id="scale-peak-rps"
-                        type="number"
-                        value={scaleForm.peak_rps}
-                        onChange={(e) =>
-                          setScaleForm((s) => ({ ...s, peak_rps: Number(e.target.value) || 1 }))
-                        }
-                        className="h-8 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <Label htmlFor="scale-rw" className="text-xs">
-                        Read:Write
-                      </Label>
-                      <Input
-                        id="scale-rw"
-                        value={scaleForm.read_write_ratio}
-                        onChange={(e) =>
-                          setScaleForm((s) => ({ ...s, read_write_ratio: e.target.value }))
-                        }
-                        className="h-8 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <Label htmlFor="scale-payload" className="text-xs">
-                        Payload (KB)
-                      </Label>
-                      <Input
-                        id="scale-payload"
-                        type="number"
-                        value={scaleForm.avg_payload_kb}
-                        onChange={(e) =>
-                          setScaleForm((s) => ({
-                            ...s,
-                            avg_payload_kb: Number(e.target.value) || 1,
-                          }))
                         }
                         className="h-8 text-xs"
                       />
@@ -333,7 +305,7 @@ export function NewProjectPage() {
             <AlertCircle className="size-4 shrink-0" />
             <span>{errorMsg}</span>
           </div>
-          <Button type="button" size="xs" variant="outline" onClick={() => void runGeneration()}>
+          <Button type="button" size="xs" variant="outline" onClick={() => void executeGeneration()}>
             Retry
           </Button>
         </div>
@@ -346,6 +318,43 @@ export function NewProjectPage() {
         onClear={clearLogs}
         onCopy={() => showToast("Copied stream logs")}
       />
+
+      <Dialog
+        open={similarMatch !== null}
+        onOpenChange={(open) => {
+          if (!open) setSimilarMatch(null)
+        }}
+      >
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Similar project already exists</DialogTitle>
+            <DialogDescription>
+              This request looks similar to{" "}
+              <strong>
+                {similarMatch?.project.title} (v{similarMatch?.project.latest_version_num})
+              </strong>
+              . Would you like to add this as a new version or create a separate project?
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="flex-col gap-2 sm:flex-row">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void executeGeneration()}
+            >
+              Create a separate project
+            </Button>
+            <Button
+              type="button"
+              onClick={() =>
+                similarMatch && void executeGeneration(similarMatch.project.id)
+              }
+            >
+              Add as a new version of {similarMatch?.project.title}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

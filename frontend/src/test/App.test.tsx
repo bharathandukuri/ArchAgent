@@ -141,6 +141,9 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
       if (url === "/api/projects") {
         return new Response(JSON.stringify([]))
       }
+      if (url === "/api/projects/match") {
+        return new Response(JSON.stringify([]))
+      }
       if (url === "/api/projects/generate/stream") {
         genCalls += 1
         const ts = "2026-12-27T04:00:01Z"
@@ -238,6 +241,10 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
         projectsList = projectsList.filter((p) => p.id !== MOCK_PROJECT.id)
         return new Response(null, { status: 204 })
       }
+      if (url === "/api/projects/merge") {
+        projectsList = [projectsList[0]]
+        return new Response(JSON.stringify({ ...MOCK_WORKSPACE_V1, project: projectsList[0] }))
+      }
       throw new Error(`Unexpected fetch: ${url} (${init?.method ?? "GET"})`)
     })
     vi.stubGlobal("fetch", fetchMock)
@@ -246,6 +253,16 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
 
     await waitFor(() => {
       expect(screen.getByText("URL Shortener")).toBeInTheDocument()
+      expect(screen.getByText("Chat Platform")).toBeInTheDocument()
+    })
+
+    // Select both projects and confirm merge
+    await user.click(screen.getByLabelText("Select URL Shortener for merge"))
+    await user.click(screen.getByLabelText("Select Chat Platform for merge"))
+    await user.click(screen.getByRole("button", { name: /Merge Selected \(2\)/i }))
+    await user.click(screen.getByRole("button", { name: /Confirm Merge/i }))
+    await waitFor(() => {
+      expect(screen.getByText("Projects merged")).toBeInTheDocument()
     })
 
     await user.click(screen.getByRole("button", { name: "Rename URL Shortener" }))

@@ -1,7 +1,7 @@
 import re
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -106,3 +106,54 @@ class ProjectRepository:
     async def delete_project(self, project: Project) -> None:
         await self.session.delete(project)
         await self.session.commit()
+
+    async def merge_projects(
+        self,
+        *,
+        target_project: Project,
+        source_projects: list[Project],
+        new_title: str | None = None,
+    ) -> Project:
+        """Merge source projects into target_project in one transaction, preserving parent links."""
+        target_id = target_project.id
+        source_ids = [p.id for p in source_projects]
+        all_ids = [target_id, *source_ids]
+        res = await self.session.execute(
+            select(SpecVersion.id, SpecVersion.arch_spec)
+            .where(SpecVersion.project_id.in_(all_ids))
+            .order_by(SpecVersion.created_at.asc(), SpecVersion.version_num.asc(), SpecVersion.id.asc())
+        )
+        ordered = list(res.all())
+
+        # Phase A: move to temporary negative version numbers to avoid uq_project_version_num collisions
+        for idx, (vid, _) in enumerate(ordered, start=1):
+            await self.session.execute(
+                update(SpecVersion)
+                .where(SpecVersion.id == vid)
+                .values(project_id=target_id, version_num=-idx)
+            )
+
+        # Phase B: assign final 1..N chronological version numbers; parent_version_id UUIDs remain intact
+        for idx, (vid, _) in enumerate(ordered, start=1):
+            await self.session.execute(
+                update(SpecVersion).where(SpecVersion.id == vid).values(version_num=idx)
+            )
+
+        final_title = target_project.title
+        if new_title and new_title.strip():
+            final_title = new_title.strip()
+        elif ordered:
+            latest_title = ordered[-1][1].get("title") if isinstance(ordered[-1][1], dict) else None
+            if isinstance(latest_title, str) and latest_title.strip():
+                final_title = latest_title.strip()
+
+        await self.session.execute(
+            update(Project).where(Project.id == target_id).values(title=final_title)
+        )
+        await self.session.execute(delete(Project).where(Project.id.in_(source_ids)))
+        await self.session.commit()
+        self.session.expire_all()
+
+        loaded = await self.get_project(target_id)
+        assert loaded is not None
+        return loaded

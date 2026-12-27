@@ -1,6 +1,7 @@
 import type {
   HealthStatus,
   OperationSpec,
+  ProjectMatch,
   ProjectSummary,
   ProjectWorkspaceResponse,
   RefineResponse,
@@ -135,6 +136,48 @@ export async function generateProjectStream(
     signal,
   })
   return consumeSseStream<ProjectWorkspaceResponse>(res, onEvent)
+}
+
+export async function regenerateProjectStream(
+  projectId: string,
+  payload: {
+    prompt: string
+    scale_overrides?: ScaleMetrics | null
+    base_version_num?: number
+    model?: string | null
+  },
+  onEvent: (event: StreamEvent<ProjectWorkspaceResponse>) => void,
+  signal?: AbortSignal
+): Promise<ProjectWorkspaceResponse> {
+  const res = await fetch(`/api/projects/${projectId}/regenerate/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  })
+  return consumeSseStream<ProjectWorkspaceResponse>(res, onEvent)
+}
+
+export async function matchProjects(prompt: string): Promise<ProjectMatch[]> {
+  const res = await fetch("/api/projects/match", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt }),
+  })
+  return handleJson<ProjectMatch[]>(res)
+}
+
+export async function mergeProjects(payload: {
+  target_project_id: string
+  source_project_ids: string[]
+  new_title?: string | null
+}): Promise<ProjectWorkspaceResponse> {
+  const res = await fetch("/api/projects/merge", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })
+  return handleJson<ProjectWorkspaceResponse>(res)
 }
 
 export async function refineProject(

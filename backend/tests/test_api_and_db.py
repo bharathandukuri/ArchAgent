@@ -474,3 +474,112 @@ async def test_sse_stream_cancels_background_task_on_disconnect(test_settings):
     chunks = [chunk async for chunk in resp.body_iterator]
     assert chunks == []
     assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_regenerate_match_and_transactional_merge(test_settings, sample_spec):
+    app = create_app(test_settings)
+    scope_payload = {
+        "intent": "generate",
+        "title": sample_spec.title,
+        "summary": sample_spec.summary,
+        "user_scale": {},
+        "clarifying_questions": [],
+    }
+    ops_payload = {
+        "actors": sample_spec.actors,
+        "proposed_dau": 50_000,
+        "proposed_dau_reason": "Link service",
+        "proposed_retention_years": 5,
+        "proposed_p99_latency_ms": 100,
+        "proposed_availability_sla": "99.9%",
+        "operations": [op.model_dump() for op in sample_spec.operations],
+    }
+
+    def _one_gen_batch():
+        return [
+            _ollama_chat_resp(scope_payload),
+            _ollama_chat_resp(ops_payload),
+            _ollama_chat_resp(sample_spec.hld.model_dump()),
+            _ollama_chat_resp(sample_spec.erd.model_dump()),
+            _ollama_chat_resp(sample_spec.lld.model_dump()),
+            _ollama_chat_resp(sample_spec.api.model_dump()),
+            _ollama_chat_resp({"tradeoffs": sample_spec.tradeoffs, "risks": sample_spec.risks}),
+        ]
+
+    respx.post("http://localhost:11434/api/chat").mock(
+        side_effect=[
+            *_one_gen_batch(),  # Project A v1
+            *_one_gen_batch(),  # Project A v2 (via /regenerate)
+            *_one_gen_batch(),  # Project B v1
+        ]
+    )
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            proj_a = (
+                await client.post(
+                    "/api/projects/generate",
+                    json={"prompt": "Design a URL shortener for custom short links"},
+                )
+            ).json()
+            pid_a = proj_a["project"]["id"]
+            v1_a_id = proj_a["version"]["id"]
+
+            # Regenerate inside Project A adds v2, never a second project
+            regen = (
+                await client.post(
+                    f"/api/projects/{pid_a}/regenerate",
+                    json={"prompt": "Design a URL shortener with analytics"},
+                )
+            ).json()
+            assert regen["project"]["id"] == pid_a
+            assert regen["version"]["version_num"] == 2
+            assert regen["version"]["parent_version_id"] == v1_a_id
+
+            # Match detects Project A for similar prompt
+            matches = (
+                await client.post(
+                    "/api/projects/match",
+                    json={"prompt": "Build a URL shortener service with custom links"},
+                )
+            ).json()
+            assert any(m["project"]["id"] == pid_a for m in matches)
+
+            # Separate Project B created afterwards
+            proj_b = (
+                await client.post(
+                    "/api/projects/generate",
+                    json={"prompt": "Another URL shortener duplicate"},
+                )
+            ).json()
+            pid_b = proj_b["project"]["id"]
+            v1_b_id = proj_b["version"]["id"]
+
+            # Merge B into A -> 3 chronological versions, parent links kept, B deleted
+            merged_resp = await client.post(
+                "/api/projects/merge",
+                json={
+                    "target_project_id": pid_a,
+                    "source_project_ids": [pid_b],
+                    "new_title": "Unified URL Shortener",
+                },
+            )
+            assert merged_resp.status_code == 200, merged_resp.text
+            merged = merged_resp.json()
+            assert merged["project"]["title"] == "Unified URL Shortener"
+            assert [v["version_num"] for v in merged["versions"]] == [1, 2, 3]
+            v2 = next(v for v in merged["versions"] if v["version_num"] == 2)
+            assert v2["parent_version_id"] == v1_a_id
+            assert merged["versions"][2]["id"] == v1_b_id
+            assert (await client.get(f"/api/projects/{pid_b}")).status_code == 404
+
+            # Invalid merge (target in sources) returns 422
+            bad_merge = await client.post(
+                "/api/projects/merge",
+                json={"target_project_id": pid_a, "source_project_ids": [pid_a]},
+            )
+            assert bad_merge.status_code == 422

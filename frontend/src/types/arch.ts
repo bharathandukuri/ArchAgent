@@ -36,6 +36,12 @@ export interface ProjectSummary {
   updated_at: string
 }
 
+export interface ProjectMatch {
+  project: ProjectSummary
+  score: number
+  reason: string
+}
+
 export interface SpecVersionSummary {
   id: string
   version_num: number

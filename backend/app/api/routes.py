@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import uuid
 from datetime import datetime
 from typing import Any
@@ -68,6 +69,29 @@ class MermaidRepairResponse(BaseModel):
 
 class ProjectRenameRequest(BaseModel):
     title: str = Field(min_length=1, max_length=255)
+
+
+class ProjectMatchRequest(BaseModel):
+    prompt: str = Field(min_length=3, max_length=4000)
+
+
+class ProjectMatchOut(BaseModel):
+    project: "ProjectSummaryOut"
+    score: float
+    reason: str
+
+
+class MergeProjectsRequest(BaseModel):
+    target_project_id: uuid.UUID
+    source_project_ids: list[uuid.UUID] = Field(min_length=1)
+    new_title: str | None = Field(default=None, max_length=255)
+
+
+class RegenerateRequest(BaseModel):
+    prompt: str = Field(min_length=5, max_length=4000)
+    scale_overrides: UserGivenScale | ScaleMetrics | None = None
+    base_version_num: int | None = None
+    model: str | None = None
 
 
 class ProjectSummaryOut(BaseModel):
@@ -340,6 +364,90 @@ async def generate_project_stream(
     return _sse_stream_with_disconnect(request, queue, worker())
 
 
+_STOPWORDS = frozenset(
+    {
+        "a", "an", "the", "and", "or", "for", "with", "to", "of", "in", "on", "by",
+        "design", "build", "create", "system", "app", "application", "service",
+        "platform", "backend", "api", "architecture", "using", "that", "this",
+    }
+)
+
+
+def _significant_tokens(text: str) -> set[str]:
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    return {w for w in words if len(w) >= 3 and w not in _STOPWORDS}
+
+
+@router.post("/projects/match", response_model=list[ProjectMatchOut])
+async def match_existing_projects(
+    body: ProjectMatchRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> list[ProjectMatchOut]:
+    repo = ProjectRepository(session)
+    projects = await repo.list_projects()
+    query_tokens = _significant_tokens(body.prompt)
+    if not query_tokens:
+        return []
+
+    matches: list[ProjectMatchOut] = []
+    for proj in projects:
+        title_tokens = _significant_tokens(proj.title)
+        prompt_tokens = _significant_tokens(proj.versions[0].user_prompt if proj.versions else "")
+        cand_tokens = title_tokens | prompt_tokens
+        if not cand_tokens:
+            continue
+        overlap = query_tokens & cand_tokens
+        if not overlap:
+            continue
+        jaccard = len(overlap) / len(query_tokens | cand_tokens)
+        title_overlap = len(query_tokens & title_tokens) / max(len(title_tokens), 1)
+        score = round(max(jaccard, title_overlap * 0.85), 3)
+        if score >= 0.25 or title_overlap >= 0.5:
+            matches.append(
+                ProjectMatchOut(
+                    project=_to_project_summary(proj),
+                    score=score,
+                    reason=f"Matches: {', '.join(sorted(overlap)[:4])}",
+                )
+            )
+    matches.sort(key=lambda m: m.score, reverse=True)
+    return matches[:3]
+
+
+@router.post("/projects/merge", response_model=ProjectWorkspaceResponse)
+async def merge_projects(
+    body: MergeProjectsRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> ProjectWorkspaceResponse:
+    if body.target_project_id in body.source_project_ids:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="target_project_id cannot appear in source_project_ids",
+        )
+    unique_sources = list(dict.fromkeys(body.source_project_ids))
+    repo = ProjectRepository(session)
+    target = await repo.get_project(body.target_project_id)
+    if target is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target project not found")
+
+    sources: list[Project] = []
+    for src_id in unique_sources:
+        src = await repo.get_project(src_id)
+        if src is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Source project not found: {src_id}",
+            )
+        sources.append(src)
+
+    merged = await repo.merge_projects(
+        target_project=target,
+        source_projects=sources,
+        new_title=body.new_title,
+    )
+    return _build_workspace_response(merged, merged.versions[-1])
+
+
 @router.get("/projects/{project_id}", response_model=ProjectWorkspaceResponse)
 async def get_project(
     project_id: uuid.UUID,
@@ -376,6 +484,145 @@ async def delete_project(
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
     await repo.delete_project(project)
+
+
+@router.post("/projects/{project_id}/regenerate", response_model=ProjectWorkspaceResponse)
+async def regenerate_project(
+    project_id: uuid.UUID,
+    body: RegenerateRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> ProjectWorkspaceResponse:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None or not project.versions:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    base_version = (
+        next((v for v in project.versions if v.version_num == body.base_version_num), None)
+        if body.base_version_num is not None
+        else project.versions[-1]
+    )
+    if base_version is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Base version not found")
+
+    pipeline = _get_pipeline(request)
+    try:
+        gen_result = await pipeline.generate(
+            body.prompt,
+            scale_overrides=body.scale_overrides,
+            model=body.model,
+        )
+    except OllamaUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except PipelineError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+    new_version = await repo.add_version(
+        project=project,
+        parent_version=base_version,
+        user_prompt=body.prompt,
+        spec=gen_result.spec,
+        change_summary="Regenerated from updated requirements",
+    )
+    reloaded = await repo.get_project(project_id)
+    assert reloaded is not None
+    return _build_workspace_response(reloaded, new_version)
+
+
+@router.post("/projects/{project_id}/regenerate/stream")
+async def regenerate_project_stream(
+    project_id: uuid.UUID,
+    body: RegenerateRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> StreamingResponse:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None or not project.versions:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    base_version = (
+        next((v for v in project.versions if v.version_num == body.base_version_num), None)
+        if body.base_version_num is not None
+        else project.versions[-1]
+    )
+    if base_version is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Base version not found")
+
+    base_version_id = base_version.id
+    pipeline = _get_pipeline(request)
+    session_factory = request.app.state.session_factory
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def on_event(event: dict[str, Any]) -> None:
+        await queue.put(f"data: {json.dumps(event)}\n\n")
+
+    async def worker() -> None:
+        try:
+            gen_result = await pipeline.generate(
+                body.prompt,
+                scale_overrides=body.scale_overrides,
+                model=body.model,
+                on_event=on_event,
+            )
+            await on_event(
+                make_stream_event(
+                    "stage_start",
+                    stage="compiling",
+                    attempt=1,
+                    message="Compiling regenerated architecture...",
+                )
+            )
+            async with session_factory() as worker_session:
+                worker_repo = ProjectRepository(worker_session)
+                loaded_project = await worker_repo.get_project(project_id)
+                assert loaded_project is not None
+                parent_v = next(v for v in loaded_project.versions if v.id == base_version_id)
+                new_version = await worker_repo.add_version(
+                    project=loaded_project,
+                    parent_version=parent_v,
+                    user_prompt=body.prompt,
+                    spec=gen_result.spec,
+                    change_summary="Regenerated from updated requirements",
+                )
+                loaded_project = await worker_repo.get_project(project_id)
+                assert loaded_project is not None
+                workspace = _build_workspace_response(loaded_project, new_version)
+
+            await on_event(
+                make_stream_event(
+                    "stage_done",
+                    stage="compiling",
+                    attempt=1,
+                    duration_ms=0,
+                    prompt_tokens=0,
+                    output_tokens=0,
+                )
+            )
+            await on_event(
+                make_stream_event(
+                    "complete",
+                    stage="compiling",
+                    attempt=1,
+                    data=workspace.model_dump(mode="json"),
+                )
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await on_event(
+                make_stream_event(
+                    "error",
+                    stage="system",
+                    attempt=1,
+                    message=str(exc),
+                )
+            )
+        finally:
+            await queue.put(None)
+
+    return _sse_stream_with_disconnect(request, queue, worker())
 
 
 @router.get("/projects/{project_id}/versions/{version_num}", response_model=ProjectWorkspaceResponse)
