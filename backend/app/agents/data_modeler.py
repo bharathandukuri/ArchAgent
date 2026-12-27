@@ -4,6 +4,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from app.agents.base import BaseAgent
+from app.schemas.dynamic import build_erd_json_schema
 from app.schemas.spec import ERDSpec, OperationSpec, ScaleMetrics, WorkloadNeed
 from app.validators.spec_validator import validate_erd
 
@@ -24,9 +25,10 @@ class DataModelerAgent(BaseAgent[DataModelerInput, ERDSpec]):
     label = "Data Modeler"
     max_retries = 2
     role_prompt = (
-        "You are the Data Modeler agent. Design a normalized relational PostgreSQL schema (ERD) with 2 to 10 tables "
-        "supporting EVERY read and write operation (including MCQ questions/answers, test cases, submissions, etc. if required). "
-        "Every table MUST have columns and at least one primary_key=true column. "
+        "You are the Data Modeler agent. Design a concise, normalized PostgreSQL schema (ERD) with 4 to 7 tables "
+        "(3 to 6 essential columns each) supporting EVERY read and write operation "
+        "(including MCQ questions/answers, test cases, submissions, etc. if required). "
+        "Every table MUST have at least one primary_key=true column. "
         "Every child table referencing another table MUST include non-empty foreign_keys objects pointing to existing tables and columns, e.g. "
         'foreign_keys: [{"column": "assessment_id", "references_table": "assessments", "references_column": "id", "one_to_one": false}]. '
         "NEVER mark status, type, role, kind, or non-one-to-one foreign key columns as unique=true."
@@ -50,7 +52,7 @@ class DataModelerAgent(BaseAgent[DataModelerInput, ERDSpec]):
         return base
 
     def build_json_schema(self, payload: DataModelerInput) -> dict[str, Any]:
-        return ERDSpec.model_json_schema()
+        return build_erd_json_schema()
 
     def validate_output(
         self, raw_data: dict[str, Any], payload: DataModelerInput
