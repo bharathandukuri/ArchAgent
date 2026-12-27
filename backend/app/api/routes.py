@@ -1,0 +1,328 @@
+import asyncio
+import json
+import uuid
+from datetime import datetime
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.compilers import compile_all
+from app.db.models import Project, SpecVersion
+from app.db.repository import ProjectRepository
+from app.db.session import get_db_session
+from app.llm.ollama_client import OllamaClient
+from app.llm.pipeline import ArchPipeline, PipelineError
+from app.schemas.spec import ArchitectureSpec, CompiledArtifacts, ScaleMetrics
+
+router = APIRouter(prefix="/api")
+
+
+class GenerateRequest(BaseModel):
+    prompt: str = Field(min_length=5, max_length=4000)
+    scale_overrides: ScaleMetrics | None = None
+    model: str | None = None
+
+
+class RefineRequest(BaseModel):
+    query: str = Field(min_length=2, max_length=4000)
+    base_version_num: int | None = None
+    model: str | None = None
+
+
+class MermaidRepairRequest(BaseModel):
+    code: str = Field(min_length=1)
+    error: str = Field(min_length=1)
+    model: str | None = None
+
+
+class MermaidRepairResponse(BaseModel):
+    repaired_code: str
+
+
+class ProjectSummaryOut(BaseModel):
+    id: uuid.UUID
+    title: str
+    slug: str
+    latest_version_num: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class SpecVersionSummaryOut(BaseModel):
+    id: uuid.UUID
+    version_num: int
+    change_summary: str
+    created_at: datetime
+
+
+class SpecVersionOut(BaseModel):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    version_num: int
+    parent_version_id: uuid.UUID | None
+    user_prompt: str
+    scale_metrics: dict[str, Any]
+    arch_spec: dict[str, Any]
+    change_summary: str
+    created_at: datetime
+
+
+class ProjectWorkspaceResponse(BaseModel):
+    project: ProjectSummaryOut
+    version: SpecVersionOut
+    versions: list[SpecVersionSummaryOut]
+    artifacts: CompiledArtifacts
+
+
+class RefineResponse(BaseModel):
+    mutated: bool
+    answer: str
+    project: ProjectSummaryOut
+    version: SpecVersionOut
+    versions: list[SpecVersionSummaryOut]
+    artifacts: CompiledArtifacts
+
+
+def _get_pipeline(request: Request) -> ArchPipeline:
+    settings = request.app.state.settings
+    client = OllamaClient(settings)
+    return ArchPipeline(client=client, settings=settings)
+
+
+def _to_project_summary(project: Project) -> ProjectSummaryOut:
+    latest_num = max((v.version_num for v in project.versions), default=0)
+    return ProjectSummaryOut(
+        id=project.id,
+        title=project.title,
+        slug=project.slug,
+        latest_version_num=latest_num,
+        created_at=project.created_at,
+        updated_at=project.updated_at,
+    )
+
+
+def _to_version_out(v: SpecVersion) -> SpecVersionOut:
+    return SpecVersionOut(
+        id=v.id,
+        project_id=v.project_id,
+        version_num=v.version_num,
+        parent_version_id=v.parent_version_id,
+        user_prompt=v.user_prompt,
+        scale_metrics=v.scale_metrics,
+        arch_spec=v.arch_spec,
+        change_summary=v.change_summary,
+        created_at=v.created_at,
+    )
+
+
+def _build_workspace_response(project: Project, target_version: SpecVersion) -> ProjectWorkspaceResponse:
+    spec = ArchitectureSpec.model_validate(target_version.arch_spec)
+    artifacts = compile_all(spec)
+    return ProjectWorkspaceResponse(
+        project=_to_project_summary(project),
+        version=_to_version_out(target_version),
+        versions=[
+            SpecVersionSummaryOut(
+                id=v.id,
+                version_num=v.version_num,
+                change_summary=v.change_summary,
+                created_at=v.created_at,
+            )
+            for v in project.versions
+        ],
+        artifacts=artifacts,
+    )
+
+
+@router.get("/health")
+async def health_check(request: Request, session: AsyncSession = Depends(get_db_session)) -> dict[str, Any]:
+    db_status = "ok"
+    try:
+        await session.execute(text("SELECT 1"))
+    except Exception:
+        db_status = "error"
+
+    settings = request.app.state.settings
+    ollama_ok, models = await OllamaClient(settings).health_check()
+    return {
+        "status": "ok" if db_status == "ok" else "degraded",
+        "db": db_status,
+        "ollama": "ok" if ollama_ok else "unreachable",
+        "ollama_model": settings.ollama_model,
+        "available_models": models,
+    }
+
+
+@router.get("/projects", response_model=list[ProjectSummaryOut])
+async def list_projects(session: AsyncSession = Depends(get_db_session)) -> list[ProjectSummaryOut]:
+    repo = ProjectRepository(session)
+    projects = await repo.list_projects()
+    return [_to_project_summary(p) for p in projects]
+
+
+@router.post("/projects/generate", response_model=ProjectWorkspaceResponse, status_code=status.HTTP_201_CREATED)
+async def generate_project(
+    body: GenerateRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> ProjectWorkspaceResponse:
+    pipeline = _get_pipeline(request)
+    try:
+        gen_result = await pipeline.generate(
+            body.prompt,
+            scale_overrides=body.scale_overrides,
+            model=body.model,
+        )
+    except PipelineError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+    repo = ProjectRepository(session)
+    project, version = await repo.create_project_with_version(
+        user_prompt=body.prompt,
+        spec=gen_result.spec,
+    )
+    loaded = await repo.get_project(project.id)
+    assert loaded is not None
+    return _build_workspace_response(loaded, version)
+
+
+@router.post("/projects/generate/stream")
+async def generate_project_stream(
+    body: GenerateRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> StreamingResponse:
+    pipeline = _get_pipeline(request)
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def on_progress(stage: str, message: str) -> None:
+        event = json.dumps({"type": "progress", "stage": stage, "message": message})
+        await queue.put(f"data: {event}\n\n")
+
+    async def worker() -> None:
+        try:
+            gen_result = await pipeline.generate(
+                body.prompt,
+                scale_overrides=body.scale_overrides,
+                model=body.model,
+                on_progress=on_progress,
+            )
+            await on_progress("compiling", "Compiling Mermaid diagrams, SQL DDL, and OpenAPI spec...")
+            repo = ProjectRepository(session)
+            project, version = await repo.create_project_with_version(
+                user_prompt=body.prompt,
+                spec=gen_result.spec,
+            )
+            loaded = await repo.get_project(project.id)
+            assert loaded is not None
+            workspace = _build_workspace_response(loaded, version)
+            done_event = json.dumps({"type": "complete", "data": workspace.model_dump(mode="json")})
+            await queue.put(f"data: {done_event}\n\n")
+        except Exception as exc:
+            err_event = json.dumps({"type": "error", "message": str(exc)})
+            await queue.put(f"data: {err_event}\n\n")
+        finally:
+            await queue.put(None)
+
+    asyncio.create_task(worker())
+
+    async def event_stream():
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            yield item
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+@router.get("/projects/{project_id}", response_model=ProjectWorkspaceResponse)
+async def get_project(
+    project_id: uuid.UUID,
+    session: AsyncSession = Depends(get_db_session),
+) -> ProjectWorkspaceResponse:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None or not project.versions:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    return _build_workspace_response(project, project.versions[-1])
+
+
+@router.get("/projects/{project_id}/versions/{version_num}", response_model=ProjectWorkspaceResponse)
+async def get_project_version(
+    project_id: uuid.UUID,
+    version_num: int,
+    session: AsyncSession = Depends(get_db_session),
+) -> ProjectWorkspaceResponse:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    version = next((v for v in project.versions if v.version_num == version_num), None)
+    if version is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Version not found")
+    return _build_workspace_response(project, version)
+
+
+@router.post("/projects/{project_id}/refine", response_model=RefineResponse)
+async def refine_project(
+    project_id: uuid.UUID,
+    body: RefineRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> RefineResponse:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None or not project.versions:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    base_version = (
+        next((v for v in project.versions if v.version_num == body.base_version_num), None)
+        if body.base_version_num is not None
+        else project.versions[-1]
+    )
+    if base_version is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Base version not found")
+
+    current_spec = ArchitectureSpec.model_validate(base_version.arch_spec)
+    pipeline = _get_pipeline(request)
+    try:
+        res = await pipeline.refine(current_spec, body.query, model=body.model)
+    except PipelineError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+    target_version = base_version
+    if res.mutated:
+        target_version = await repo.add_version(
+            project=project,
+            parent_version=project.versions[-1],
+            user_prompt=body.query,
+            spec=res.spec,
+            change_summary=res.change_summary or "Refined architecture",
+        )
+        project = await repo.get_project(project_id)
+        assert project is not None
+
+    workspace = _build_workspace_response(project, target_version)
+    return RefineResponse(
+        mutated=res.mutated,
+        answer=res.answer,
+        project=workspace.project,
+        version=workspace.version,
+        versions=workspace.versions,
+        artifacts=workspace.artifacts,
+    )
+
+
+@router.post("/mermaid/repair", response_model=MermaidRepairResponse)
+async def repair_mermaid(body: MermaidRepairRequest, request: Request) -> MermaidRepairResponse:
+    pipeline = _get_pipeline(request)
+    try:
+        repaired = await pipeline.repair_mermaid(body.code, body.error, model=body.model)
+    except PipelineError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+    return MermaidRepairResponse(repaired_code=repaired)
