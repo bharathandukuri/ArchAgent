@@ -27,6 +27,8 @@ class APIDesignerAgent(BaseAgent[APIDesignerInput, APISpec]):
         "You are the API Designer agent. Design clean REST endpoints under base_path (default '/api/v1') "
         "covering EVERY operation ID. Keep endpoint.path relative (e.g. '/submissions', NOT '/api/v1/submissions'). "
         "service_id MUST come from the provided HLD node IDs, tables_touched MUST come from the ERD table names, "
+        "each endpoint's operation_ids array MUST be non-empty using the exact provided operation IDs, "
+        "every operation ID MUST appear in at least one endpoint's operation_ids, "
         "and every write operation MUST map to an endpoint touching the table(s) that hold its data."
     )
 
@@ -41,11 +43,13 @@ class APIDesignerAgent(BaseAgent[APIDesignerInput, APISpec]):
             ],
             indent=2,
         )
+        op_ids = [op.id for op in payload.operations]
         ops_json = json.dumps([op.model_dump() for op in payload.operations], indent=2)
         base = (
             f"System: {payload.title}\n"
             f"Requirements: {payload.user_prompt}\n"
             f"Services: {payload.node_ids}\n"
+            f"Required Operation IDs (ALL must be mapped via endpoint.operation_ids): {op_ids}\n"
             f"Tables:\n{tables_summary}\n"
             f"Operations:\n{ops_json}"
         )
