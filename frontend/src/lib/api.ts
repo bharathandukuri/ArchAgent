@@ -4,7 +4,7 @@ import type {
   ProjectWorkspaceResponse,
   RefineResponse,
   ScaleMetrics,
-  StreamProgressEvent,
+  StreamEvent,
 } from "@/types/arch"
 
 async function handleJson<T>(res: Response): Promise<T> {
@@ -19,6 +19,51 @@ async function handleJson<T>(res: Response): Promise<T> {
     throw new Error(detail)
   }
   return res.json() as Promise<T>
+}
+
+async function consumeSseStream<TComplete>(
+  res: Response,
+  onEvent: (event: StreamEvent<TComplete>) => void
+): Promise<TComplete> {
+  if (!res.ok) {
+    return handleJson<TComplete>(res)
+  }
+
+  const reader = res.body?.getReader()
+  if (!reader) {
+    throw new Error("Streaming response body unavailable")
+  }
+
+  const decoder = new TextDecoder()
+  let buffer = ""
+  let finalResult: TComplete | null = null
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+
+    const lines = buffer.split("\n")
+    buffer = lines.pop() ?? ""
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim()
+      if (!line.startsWith("data: ")) continue
+      const event = JSON.parse(line.slice(6)) as StreamEvent<TComplete>
+      onEvent(event)
+      if (event.type === "error") {
+        throw new Error(event.message || "Streaming request failed")
+      }
+      if (event.type === "complete" && event.data !== undefined) {
+        finalResult = event.data
+      }
+    }
+  }
+
+  if (!finalResult) {
+    throw new Error("Stream ended before completion")
+  }
+  return finalResult
 }
 
 export async function fetchHealth(): Promise<HealthStatus> {
@@ -50,53 +95,16 @@ export async function generateProjectStream(
     scale_overrides?: ScaleMetrics | null
     model?: string | null
   },
-  onProgress: (stage: string, message: string) => void
+  onEvent: (event: StreamEvent<ProjectWorkspaceResponse>) => void,
+  signal?: AbortSignal
 ): Promise<ProjectWorkspaceResponse> {
   const res = await fetch("/api/projects/generate/stream", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+    signal,
   })
-
-  if (!res.ok) {
-    return handleJson<ProjectWorkspaceResponse>(res)
-  }
-
-  const reader = res.body?.getReader()
-  if (!reader) {
-    throw new Error("Streaming response body unavailable")
-  }
-
-  const decoder = new TextDecoder()
-  let buffer = ""
-  let finalResult: ProjectWorkspaceResponse | null = null
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-
-    const lines = buffer.split("\n")
-    buffer = lines.pop() ?? ""
-
-    for (const rawLine of lines) {
-      const line = rawLine.trim()
-      if (!line.startsWith("data: ")) continue
-      const event = JSON.parse(line.slice(6)) as StreamProgressEvent
-      if (event.type === "progress" && event.stage && event.message) {
-        onProgress(event.stage, event.message)
-      } else if (event.type === "error") {
-        throw new Error(event.message || "Generation failed")
-      } else if (event.type === "complete" && event.data) {
-        finalResult = event.data
-      }
-    }
-  }
-
-  if (!finalResult) {
-    throw new Error("Generation stream ended before completion")
-  }
-  return finalResult
+  return consumeSseStream<ProjectWorkspaceResponse>(res, onEvent)
 }
 
 export async function refineProject(
@@ -109,6 +117,21 @@ export async function refineProject(
     body: JSON.stringify(payload),
   })
   return handleJson<RefineResponse>(res)
+}
+
+export async function refineProjectStream(
+  projectId: string,
+  payload: { query: string; base_version_num?: number; model?: string | null },
+  onEvent: (event: StreamEvent<RefineResponse>) => void,
+  signal?: AbortSignal
+): Promise<RefineResponse> {
+  const res = await fetch(`/api/projects/${projectId}/refine/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  })
+  return consumeSseStream<RefineResponse>(res, onEvent)
 }
 
 export async function repairMermaid(

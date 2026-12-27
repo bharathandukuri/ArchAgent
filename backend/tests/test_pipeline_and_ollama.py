@@ -5,30 +5,44 @@ import pytest
 import respx
 
 from app.config import Settings
-from app.llm.ollama_client import OllamaClient
+from app.llm.ollama_client import OllamaClient, OllamaUnavailableError
 from app.llm.pipeline import ArchPipeline, PipelineError
 
 
-def _ollama_chat_resp(content_obj: dict, done_reason: str = "stop") -> httpx.Response:
-    return httpx.Response(
-        200,
-        json={
+def _ollama_chat_resp(
+    content_obj: dict,
+    done_reason: str = "stop",
+    *,
+    prompt_eval_count: int = 120,
+    eval_count: int = 45,
+) -> httpx.Response:
+    text = json.dumps(content_obj)
+    mid = max(1, len(text) // 2)
+    chunks = [
+        {"model": "qwen3:4b", "message": {"role": "assistant", "content": text[:mid]}, "done": False},
+        {"model": "qwen3:4b", "message": {"role": "assistant", "content": text[mid:]}, "done": False},
+        {
             "model": "qwen3:4b",
+            "message": {"role": "assistant", "content": ""},
             "done": True,
             "done_reason": done_reason,
-            "message": {"role": "assistant", "content": json.dumps(content_obj)},
+            "prompt_eval_count": prompt_eval_count,
+            "eval_count": eval_count,
         },
-    )
+    ]
+    ndjson = "\n".join(json.dumps(c) for c in chunks) + "\n"
+    return httpx.Response(200, content=ndjson.encode("utf-8"), headers={"Content-Type": "application/x-ndjson"})
 
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_pipeline_generate_5_steps_with_dynamic_enums(sample_spec):
+async def test_pipeline_generate_5_steps_with_dynamic_enums_and_stream_events(sample_spec):
     settings = Settings(ollama_base_url="http://localhost:11434", ollama_model="qwen3:4b")
     client = OllamaClient(settings)
     pipeline = ArchPipeline(client=client, settings=settings)
 
     captured_requests: list[dict] = []
+    captured_events: list[dict] = []
 
     scope_payload = {
         "intent": "generate",
@@ -38,22 +52,13 @@ async def test_pipeline_generate_5_steps_with_dynamic_enums(sample_spec):
         "scale_metrics": sample_spec.scale_metrics.model_dump(),
         "clarifying_questions": [],
     }
-    hld_payload = sample_spec.hld.model_dump()
-    erd_payload = sample_spec.erd.model_dump()
-    lld_payload = sample_spec.lld.model_dump()
-    api_payload = sample_spec.api.model_dump()
-    narrative_payload = {
-        "tradeoffs": sample_spec.tradeoffs,
-        "risks": sample_spec.risks,
-    }
-
     responses = [
         _ollama_chat_resp(scope_payload),
-        _ollama_chat_resp(hld_payload),
-        _ollama_chat_resp(erd_payload),
-        _ollama_chat_resp(lld_payload),
-        _ollama_chat_resp(api_payload),
-        _ollama_chat_resp(narrative_payload),
+        _ollama_chat_resp(sample_spec.hld.model_dump()),
+        _ollama_chat_resp(sample_spec.erd.model_dump()),
+        _ollama_chat_resp(sample_spec.lld.model_dump()),
+        _ollama_chat_resp(sample_spec.api.model_dump()),
+        _ollama_chat_resp({"tradeoffs": sample_spec.tradeoffs, "risks": sample_spec.risks}),
     ]
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -63,20 +68,35 @@ async def test_pipeline_generate_5_steps_with_dynamic_enums(sample_spec):
 
     respx.post("http://localhost:11434/api/chat").mock(side_effect=handler)
 
-    result = await pipeline.generate("Design a URL shortener for 1M DAU")
+    async def on_event(evt: dict) -> None:
+        captured_events.append(evt)
+
+    result = await pipeline.generate("Design a URL shortener for 1M DAU", on_event=on_event)
 
     assert result.spec.title == "URL Shortener"
     assert len(captured_requests) == 6
-    # Step 1 & 3 disable thinking
+    assert all(req["stream"] is True for req in captured_requests)
     assert captured_requests[0]["think"] is False
     assert captured_requests[2]["think"] is False
-    # Step 4 (LLD) injects dynamic enum of HLD node IDs
+
     lld_schema_str = json.dumps(captured_requests[3]["format"])
     assert '"shortener_svc"' in lld_schema_str
-    # Step 5 (API) injects dynamic enum of HLD node IDs & ERD table names
     api_schema_str = json.dumps(captured_requests[4]["format"])
     assert '"short_urls"' in api_schema_str
     assert '"shortener_svc"' in api_schema_str
+
+    # Verify structured SSE event fields
+    assert any(e["type"] == "stage_start" and e["stage"] == "scope" for e in captured_events)
+    assert any(e["type"] == "token" and e["stage"] == "hld" and e["text"] for e in captured_events)
+    done_evts = [e for e in captured_events if e["type"] == "stage_done"]
+    assert len(done_evts) == 6
+    for evt in captured_events:
+        assert "stage" in evt
+        assert "attempt" in evt
+        assert "timestamp" in evt
+    assert done_evts[0]["prompt_tokens"] == 120
+    assert done_evts[0]["output_tokens"] == 45
+    assert isinstance(done_evts[0]["duration_ms"], int)
 
 
 @pytest.mark.asyncio
@@ -109,7 +129,7 @@ async def test_pipeline_retries_on_length_truncation_then_fails(sample_spec):
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_pipeline_retries_on_semantic_validation_error_and_succeeds(sample_spec):
+async def test_pipeline_emits_validation_error_and_retry_events_on_failure(sample_spec):
     settings = Settings(ollama_base_url="http://localhost:11434", ollama_model="qwen3:4b")
     client = OllamaClient(settings)
     pipeline = ArchPipeline(client=client, settings=settings)
@@ -123,13 +143,13 @@ async def test_pipeline_retries_on_semantic_validation_error_and_succeeds(sample
         "clarifying_questions": [],
     }
     bad_hld = sample_spec.hld.model_dump()
-    bad_hld["edges"] = []  # invalid empty edges!
+    bad_hld["edges"] = []
 
     respx.post("http://localhost:11434/api/chat").mock(
         side_effect=[
             _ollama_chat_resp(scope_payload),
-            _ollama_chat_resp(bad_hld),  # fails semantic check
-            _ollama_chat_resp(sample_spec.hld.model_dump()),  # retry succeeds!
+            _ollama_chat_resp(bad_hld),
+            _ollama_chat_resp(sample_spec.hld.model_dump()),
             _ollama_chat_resp(sample_spec.erd.model_dump()),
             _ollama_chat_resp(sample_spec.lld.model_dump()),
             _ollama_chat_resp(sample_spec.api.model_dump()),
@@ -137,8 +157,18 @@ async def test_pipeline_retries_on_semantic_validation_error_and_succeeds(sample
         ]
     )
 
-    result = await pipeline.generate("Design URL shortener")
+    events: list[dict] = []
+
+    async def on_event(evt: dict) -> None:
+        events.append(evt)
+
+    result = await pipeline.generate("Design URL shortener", on_event=on_event)
     assert len(result.spec.hld.edges) == len(sample_spec.hld.edges)
+
+    hld_events = [e for e in events if e["stage"] == "hld"]
+    assert any(e["type"] == "validation_error" and e["attempt"] == 1 for e in hld_events)
+    assert any(e["type"] == "retry" and e["attempt"] == 2 for e in hld_events)
+    assert any(e["type"] == "stage_done" and e["attempt"] == 2 for e in hld_events)
 
 
 @pytest.mark.asyncio
@@ -172,7 +202,6 @@ async def test_pipeline_refine_qa_does_not_mutate_and_modify_applies_ops(sample_
     client = OllamaClient(settings)
     pipeline = ArchPipeline(client=client, settings=settings)
 
-    # 1. Q&A mode
     respx.post("http://localhost:11434/api/chat").mock(
         side_effect=[
             _ollama_chat_resp({"mode": "qa", "answer": "Redis is the hot-key SPOF if unsharded."}),
@@ -183,7 +212,6 @@ async def test_pipeline_refine_qa_does_not_mutate_and_modify_applies_ops(sample_
     assert "SPOF" in qa_res.answer
     assert qa_res.spec == sample_spec
 
-    # 2. Modify mode
     respx.post("http://localhost:11434/api/chat").mock(
         side_effect=[
             _ollama_chat_resp(
@@ -192,9 +220,7 @@ async def test_pipeline_refine_qa_does_not_mutate_and_modify_applies_ops(sample_
                     "answer": "Updated peak RPS to 20,000.",
                     "mutations": {
                         "change_summary": "Scale peak RPS to 20k",
-                        "operations": [
-                            {"op": "update_scale", "peak_rps": 20000.0}
-                        ],
+                        "operations": [{"op": "update_scale", "peak_rps": 20000.0}],
                     },
                 }
             ),
@@ -213,24 +239,17 @@ async def test_ollama_client_rejects_malformed_json_and_non_object():
     client = OllamaClient(settings)
     pipeline = ArchPipeline(client=client, settings=settings, max_retries=0)
 
+    def raw_ndjson(text: str) -> httpx.Response:
+        lines = [
+            json.dumps({"message": {"content": text}, "done": False}),
+            json.dumps({"message": {"content": ""}, "done": True, "done_reason": "stop"}),
+        ]
+        return httpx.Response(200, content=("\n".join(lines) + "\n").encode("utf-8"))
+
     respx.post("http://localhost:11434/api/chat").mock(
         side_effect=[
-            httpx.Response(
-                200,
-                json={
-                    "done": True,
-                    "done_reason": "stop",
-                    "message": {"content": "{not-valid-json"},
-                },
-            ),
-            httpx.Response(
-                200,
-                json={
-                    "done": True,
-                    "done_reason": "stop",
-                    "message": {"content": "[1, 2, 3]"},
-                },
-            ),
+            raw_ndjson("{not-valid-json"),
+            raw_ndjson("[1, 2, 3]"),
         ]
     )
 
@@ -244,8 +263,6 @@ async def test_ollama_client_rejects_malformed_json_and_non_object():
 @pytest.mark.asyncio
 @respx.mock
 async def test_ollama_client_raises_unavailable_on_connect_error_and_timeout():
-    from app.llm.ollama_client import OllamaUnavailableError
-
     settings = Settings(ollama_base_url="http://localhost:11434", ollama_model="qwen3:4b")
     client = OllamaClient(settings)
     pipeline = ArchPipeline(client=client, settings=settings)

@@ -38,13 +38,15 @@ import { Spinner } from "@/components/ui/spinner"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { TooltipProvider } from "@/components/ui/tooltip"
+import { StreamLogPanel } from "@/components/StreamLogPanel"
+import { useStreamLogs } from "@/hooks/useStreamLogs"
 import {
   fetchHealth,
   generateProjectStream,
   getProject,
   getProjectVersion,
   listProjects,
-  refineProject,
+  refineProjectStream,
   repairMermaid,
 } from "@/lib/api"
 import type {
@@ -112,6 +114,8 @@ export function App() {
   const [refineQuery, setRefineQuery] = React.useState("")
   const [refining, setRefining] = React.useState(false)
   const [lastAnswer, setLastAnswer] = React.useState<{ text: string; mutated: boolean } | null>(null)
+  const { stages, applyEvent, clear: clearLogs } = useStreamLogs()
+  const abortRef = React.useRef<AbortController | null>(null)
 
   const [docMode, setDocMode] = React.useState<"preview" | "edit" | "split">("preview")
   const [markdownDraft, setMarkdownDraft] = React.useState("")
@@ -154,12 +158,21 @@ export function App() {
       .catch(() => null)
   }, [])
 
+  const handleCancelStream = React.useCallback(() => {
+    abortRef.current?.abort()
+  }, [])
+
   const handleGenerate = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!prompt.trim() || generating) return
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+
     setGenerating(true)
     setErrorMsg(null)
     setLastAnswer(null)
+    clearLogs()
     setProgressStage("scope")
     setProgressMsg("Connecting to local Ollama pipeline...")
 
@@ -169,16 +182,27 @@ export function App() {
           prompt: prompt.trim(),
           scale_overrides: useScaleOverrides ? scaleForm : null,
         },
-        (stage, message) => {
-          setProgressStage(stage)
-          setProgressMsg(message)
-        }
+        (evt) => {
+          applyEvent(evt)
+          if (evt.type === "stage_start" || evt.type === "retry") {
+            setProgressStage(evt.stage)
+            if (evt.message) setProgressMsg(evt.message)
+          }
+        },
+        controller.signal
       )
       syncWorkspaceState(ws)
       setProjects((prev) => [ws.project, ...prev.filter((p) => p.id !== ws.project.id)])
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to generate architecture")
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setErrorMsg("Generation cancelled.")
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : "Failed to generate architecture")
+      }
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null
+      }
       setGenerating(false)
       setProgressStage("")
       setProgressMsg("")
@@ -212,13 +236,23 @@ export function App() {
   const handleRefine = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!workspace || !refineQuery.trim() || refining) return
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+
     setRefining(true)
     setErrorMsg(null)
+    clearLogs()
     try {
-      const res = await refineProject(workspace.project.id, {
-        query: refineQuery.trim(),
-        base_version_num: workspace.version.version_num,
-      })
+      const res = await refineProjectStream(
+        workspace.project.id,
+        {
+          query: refineQuery.trim(),
+          base_version_num: workspace.version.version_num,
+        },
+        (evt) => applyEvent(evt),
+        controller.signal
+      )
       setLastAnswer({ text: res.answer, mutated: res.mutated })
       if (res.mutated) {
         syncWorkspaceState(res)
@@ -228,8 +262,15 @@ export function App() {
       }
       setRefineQuery("")
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Refinement failed")
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setErrorMsg("Refinement cancelled.")
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : "Refinement failed")
+      }
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null
+      }
       setRefining(false)
     }
   }
@@ -543,6 +584,13 @@ export function App() {
                 </CardContent>
               </Card>
             ) : null}
+
+            <StreamLogPanel
+              stages={stages}
+              isStreaming={generating || refining}
+              onCancel={handleCancelStream}
+              onClear={clearLogs}
+            />
 
             {errorMsg ? (
               <div className="flex items-start gap-2 rounded-lg border border-destructive/50 bg-destructive/10 p-3 text-xs text-destructive">

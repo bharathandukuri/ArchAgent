@@ -15,7 +15,7 @@ from app.db.models import Project, SpecVersion
 from app.db.repository import ProjectRepository
 from app.db.session import get_db_session
 from app.llm.ollama_client import OllamaClient, OllamaUnavailableError
-from app.llm.pipeline import ArchPipeline, PipelineError
+from app.llm.pipeline import ArchPipeline, PipelineError, make_stream_event
 from app.schemas.spec import ArchitectureSpec, CompiledArtifacts, ScaleMetrics
 
 router = APIRouter(prefix="/api")
@@ -192,18 +192,51 @@ async def generate_project(
     return _build_workspace_response(loaded, version)
 
 
+def _sse_stream_with_disconnect(
+    request: Request,
+    queue: asyncio.Queue[str | None],
+    worker_coro,
+) -> StreamingResponse:
+    task = asyncio.create_task(worker_coro)
+
+    async def event_stream():
+        try:
+            while True:
+                if await request.is_disconnected():
+                    task.cancel()
+                    break
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    continue
+                if item is None:
+                    break
+                yield item
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        finally:
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
 @router.post("/projects/generate/stream")
 async def generate_project_stream(
     body: GenerateRequest,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
 ) -> StreamingResponse:
     pipeline = _get_pipeline(request)
+    session_factory = request.app.state.session_factory
     queue: asyncio.Queue[str | None] = asyncio.Queue()
 
-    async def on_progress(stage: str, message: str) -> None:
-        event = json.dumps({"type": "progress", "stage": stage, "message": message})
-        await queue.put(f"data: {event}\n\n")
+    async def on_event(event: dict[str, Any]) -> None:
+        await queue.put(f"data: {json.dumps(event)}\n\n")
 
     async def worker() -> None:
         try:
@@ -211,35 +244,59 @@ async def generate_project_stream(
                 body.prompt,
                 scale_overrides=body.scale_overrides,
                 model=body.model,
-                on_progress=on_progress,
+                on_event=on_event,
             )
-            await on_progress("compiling", "Compiling Mermaid diagrams, SQL DDL, and OpenAPI spec...")
-            repo = ProjectRepository(session)
-            project, version = await repo.create_project_with_version(
-                user_prompt=body.prompt,
-                spec=gen_result.spec,
+            await on_event(
+                make_stream_event(
+                    "stage_start",
+                    stage="compiling",
+                    attempt=1,
+                    message="Compiling Mermaid diagrams, SQL DDL, and OpenAPI spec...",
+                )
             )
-            loaded = await repo.get_project(project.id)
-            assert loaded is not None
-            workspace = _build_workspace_response(loaded, version)
-            done_event = json.dumps({"type": "complete", "data": workspace.model_dump(mode="json")})
-            await queue.put(f"data: {done_event}\n\n")
+            async with session_factory() as session:
+                repo = ProjectRepository(session)
+                project, version = await repo.create_project_with_version(
+                    user_prompt=body.prompt,
+                    spec=gen_result.spec,
+                )
+                loaded = await repo.get_project(project.id)
+                assert loaded is not None
+                workspace = _build_workspace_response(loaded, version)
+
+            await on_event(
+                make_stream_event(
+                    "stage_done",
+                    stage="compiling",
+                    attempt=1,
+                    duration_ms=0,
+                    prompt_tokens=0,
+                    output_tokens=0,
+                )
+            )
+            await on_event(
+                make_stream_event(
+                    "complete",
+                    stage="compiling",
+                    attempt=1,
+                    data=workspace.model_dump(mode="json"),
+                )
+            )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            err_event = json.dumps({"type": "error", "message": str(exc)})
-            await queue.put(f"data: {err_event}\n\n")
+            await on_event(
+                make_stream_event(
+                    "error",
+                    stage="system",
+                    attempt=1,
+                    message=str(exc),
+                )
+            )
         finally:
             await queue.put(None)
 
-    asyncio.create_task(worker())
-
-    async def event_stream():
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            yield item
-
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    return _sse_stream_with_disconnect(request, queue, worker())
 
 
 @router.get("/projects/{project_id}", response_model=ProjectWorkspaceResponse)
@@ -320,6 +377,95 @@ async def refine_project(
         versions=workspace.versions,
         artifacts=workspace.artifacts,
     )
+
+
+@router.post("/projects/{project_id}/refine/stream")
+async def refine_project_stream(
+    project_id: uuid.UUID,
+    body: RefineRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> StreamingResponse:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None or not project.versions:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    base_version = (
+        next((v for v in project.versions if v.version_num == body.base_version_num), None)
+        if body.base_version_num is not None
+        else project.versions[-1]
+    )
+    if base_version is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Base version not found")
+
+    base_version_id = base_version.id
+    current_spec = ArchitectureSpec.model_validate(base_version.arch_spec)
+    pipeline = _get_pipeline(request)
+    session_factory = request.app.state.session_factory
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def on_event(event: dict[str, Any]) -> None:
+        await queue.put(f"data: {json.dumps(event)}\n\n")
+
+    async def worker() -> None:
+        try:
+            res = await pipeline.refine(
+                current_spec,
+                body.query,
+                model=body.model,
+                on_event=on_event,
+            )
+            async with session_factory() as worker_session:
+                worker_repo = ProjectRepository(worker_session)
+                loaded_project = await worker_repo.get_project(project_id)
+                assert loaded_project is not None
+                target_version = next(
+                    v for v in loaded_project.versions if v.id == base_version_id
+                )
+                if res.mutated:
+                    target_version = await worker_repo.add_version(
+                        project=loaded_project,
+                        parent_version=target_version,
+                        user_prompt=body.query,
+                        spec=res.spec,
+                        change_summary=res.change_summary or "Refined architecture",
+                    )
+                    loaded_project = await worker_repo.get_project(project_id)
+                    assert loaded_project is not None
+                workspace = _build_workspace_response(loaded_project, target_version)
+
+            payload = RefineResponse(
+                mutated=res.mutated,
+                answer=res.answer,
+                project=workspace.project,
+                version=workspace.version,
+                versions=workspace.versions,
+                artifacts=workspace.artifacts,
+            )
+            await on_event(
+                make_stream_event(
+                    "complete",
+                    stage="refine",
+                    attempt=1,
+                    data=payload.model_dump(mode="json"),
+                )
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await on_event(
+                make_stream_event(
+                    "error",
+                    stage="refine",
+                    attempt=1,
+                    message=str(exc),
+                )
+            )
+        finally:
+            await queue.put(None)
+
+    return _sse_stream_with_disconnect(request, queue, worker())
 
 
 @router.post("/mermaid/repair", response_model=MermaidRepairResponse)

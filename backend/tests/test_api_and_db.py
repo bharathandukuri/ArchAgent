@@ -1,3 +1,4 @@
+import asyncio
 import json
 import uuid
 
@@ -19,15 +20,20 @@ def test_settings() -> Settings:
 
 
 def _ollama_chat_resp(content_obj: dict, done_reason: str = "stop") -> httpx.Response:
-    return httpx.Response(
-        200,
-        json={
+    text = json.dumps(content_obj)
+    chunks = [
+        {"model": "qwen3:4b", "message": {"role": "assistant", "content": text}, "done": False},
+        {
             "model": "qwen3:4b",
+            "message": {"role": "assistant", "content": ""},
             "done": True,
             "done_reason": done_reason,
-            "message": {"role": "assistant", "content": json.dumps(content_obj)},
+            "prompt_eval_count": 100,
+            "eval_count": 50,
         },
-    )
+    ]
+    ndjson = "\n".join(json.dumps(c) for c in chunks) + "\n"
+    return httpx.Response(200, content=ndjson.encode("utf-8"), headers={"Content-Type": "application/x-ndjson"})
 
 
 @pytest.mark.asyncio
@@ -75,7 +81,18 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
             _ollama_chat_resp(sample_spec.lld.model_dump()),
             _ollama_chat_resp(sample_spec.api.model_dump()),
             _ollama_chat_resp({"tradeoffs": sample_spec.tradeoffs, "risks": sample_spec.risks}),
-            # 6. generate error (off_topic)
+            # 6. stream refine (creates v2 on streamed project)
+            _ollama_chat_resp(
+                {
+                    "mode": "modify",
+                    "answer": "Streamed refinement complete.",
+                    "mutations": {
+                        "change_summary": "Streamed retention 12 yrs",
+                        "operations": [{"op": "update_scale", "retention_years": 12}],
+                    },
+                }
+            ),
+            # 7. generate error (off_topic)
             _ollama_chat_resp(
                 {
                     "intent": "off_topic",
@@ -99,13 +116,11 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as client:
-            # Health ok
             health = await client.get("/api/health")
             assert health.status_code == 200
             assert health.json()["db"] == "ok"
             assert health.json()["ollama"] == "ok"
 
-            # Health degraded/unreachable ollama
             health2 = await client.get("/api/health")
             assert health2.status_code == 200
             assert health2.json()["ollama"] == "unreachable"
@@ -121,7 +136,6 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
             assert data["version"]["version_num"] == 1
             assert data["artifacts"]["hld_mermaid"].startswith("flowchart TD")
 
-            # Get & List
             fetched = await client.get(f"/api/projects/{project_id}")
             assert fetched.status_code == 200
             assert fetched.json()["artifacts"]["erd_mermaid"].startswith("erDiagram")
@@ -130,7 +144,7 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
             assert listed.status_code == 200
             assert any(p["id"] == project_id for p in listed.json())
 
-            # Refine QA does not bump version
+            # Refine QA
             qa_resp = await client.post(
                 f"/api/projects/{project_id}/refine",
                 json={"query": "Why Redis?"},
@@ -151,7 +165,7 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
             assert mod_resp.json()["version"]["parent_version_id"] == v1_id
             assert mod_resp.json()["version"]["arch_spec"]["scale_metrics"]["retention_years"] == 10
 
-            # Fetch v1 & missing version 99 & missing project
+            # Version checks & 404s
             v1 = await client.get(f"/api/projects/{project_id}/versions/1")
             assert v1.status_code == 200
             assert v1.json()["version"]["arch_spec"]["scale_metrics"]["retention_years"] == 5
@@ -178,7 +192,7 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
             assert rep.status_code == 200
             assert "flowchart TD" in rep.json()["repaired_code"]
 
-            # SSE streaming generate
+            # SSE streaming generate with structured events
             stream_resp = await client.post(
                 "/api/projects/generate/stream",
                 json={"prompt": "Design a URL shortener via stream"},
@@ -189,9 +203,26 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
                 for line in stream_resp.text.splitlines()
                 if line.startswith("data: ")
             ]
-            assert any(e["type"] == "progress" and e["stage"] == "scope" for e in events)
+            assert any(e["type"] == "stage_start" and e["stage"] == "scope" for e in events)
+            assert any(e["type"] == "token" and e["stage"] == "hld" for e in events)
+            assert any(e["type"] == "stage_done" and e["stage"] == "api" for e in events)
             assert events[-1]["type"] == "complete"
-            assert events[-1]["data"]["version"]["version_num"] == 1
+            streamed_pid = events[-1]["data"]["project"]["id"]
+
+            # SSE streaming refine
+            refine_stream = await client.post(
+                f"/api/projects/{streamed_pid}/refine/stream",
+                json={"query": "Keep data 12 years"},
+            )
+            assert refine_stream.status_code == 200
+            ref_events = [
+                json.loads(line.removeprefix("data: "))
+                for line in refine_stream.text.splitlines()
+                if line.startswith("data: ")
+            ]
+            assert any(e["type"] == "stage_start" and e["stage"] == "refine" for e in ref_events)
+            assert ref_events[-1]["type"] == "complete"
+            assert ref_events[-1]["data"]["version"]["version_num"] == 2
 
             # Off-topic returns 422
             bad_gen = await client.post(
@@ -217,14 +248,12 @@ async def test_refine_from_older_version_branches_parent_and_increments_latest_p
     }
     respx.post("http://localhost:11434/api/chat").mock(
         side_effect=[
-            # v1
             _ollama_chat_resp(scope_payload),
             _ollama_chat_resp(sample_spec.hld.model_dump()),
             _ollama_chat_resp(sample_spec.erd.model_dump()),
             _ollama_chat_resp(sample_spec.lld.model_dump()),
             _ollama_chat_resp(sample_spec.api.model_dump()),
             _ollama_chat_resp({"tradeoffs": sample_spec.tradeoffs, "risks": sample_spec.risks}),
-            # v2 (from v1)
             _ollama_chat_resp(
                 {
                     "mode": "modify",
@@ -235,7 +264,6 @@ async def test_refine_from_older_version_branches_parent_and_increments_latest_p
                     },
                 }
             ),
-            # v3 (refined from v1 again!)
             _ollama_chat_resp(
                 {
                     "mode": "modify",
@@ -315,3 +343,39 @@ async def test_ollama_errors_return_503_on_rest_and_error_event_on_stream(test_s
             ]
             assert events[-1]["type"] == "error"
             assert "Ollama" in events[-1]["message"]
+
+
+@pytest.mark.asyncio
+async def test_sse_stream_cancels_background_task_on_disconnect(test_settings):
+    from fastapi import Request
+
+    from app.api.routes import _sse_stream_with_disconnect
+
+    cancelled = asyncio.Event()
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def slow_worker() -> None:
+        try:
+            await queue.put("data: {\"type\": \"stage_start\"}\n\n")
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/projects/generate/stream",
+        "headers": [],
+    }
+    request = Request(scope, receive=receive)
+    resp = _sse_stream_with_disconnect(request, queue, slow_worker())
+
+    # Allow slow_worker coroutine to start and enter try/sleep block
+    await asyncio.sleep(0)
+    chunks = [chunk async for chunk in resp.body_iterator]
+    assert chunks == []
+    assert cancelled.is_set()

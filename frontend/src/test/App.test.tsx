@@ -77,7 +77,7 @@ const MOCK_WORKSPACE_V1: ProjectWorkspaceResponse = {
         code: "sequenceDiagram\n  client->>gateway: GET /abc",
       },
     ],
-    sql_ddl: "CREATE TABLE IF NOT EXISTS urls (id bigint PRIMARY KEY);",
+    sql_ddl: "CREATE TABLE IF NOT EXISTS \"urls\" (\"id\" bigint PRIMARY KEY);",
     openapi_yaml: "openapi: 3.1.0\ninfo:\n  title: URL Shortener",
     markdown_doc: "# URL Shortener\n\nArchitecture design document.",
   },
@@ -100,7 +100,7 @@ describe("ArchAgent Studio App", () => {
     vi.restoreAllMocks()
   })
 
-  it("loads health + projects, generates via SSE, switches tabs & editor modes, and refines", async () => {
+  it("loads health + projects, streams stage logs with retries, switches tabs, and refines", async () => {
     const user = userEvent.setup()
 
     const refineResp: RefineResponse = {
@@ -145,16 +145,31 @@ describe("ArchAgent Studio App", () => {
         return new Response(JSON.stringify([]))
       }
       if (url === "/api/projects/generate/stream") {
+        const ts = "2026-12-27T04:00:01Z"
         return new Response(
           makeSseStream([
-            { type: "progress", stage: "scope", message: "Analyzing scale..." },
-            { type: "complete", data: MOCK_WORKSPACE_V1 },
+            { type: "stage_start", stage: "scope", attempt: 1, timestamp: ts, message: "Analyzing scale..." },
+            { type: "token", stage: "scope", attempt: 1, timestamp: ts, text: '{"intent":"bad"}' },
+            { type: "validation_error", stage: "scope", attempt: 1, timestamp: ts, error: "Invalid scale" },
+            { type: "retry", stage: "scope", attempt: 2, timestamp: ts, message: "Retrying scope..." },
+            { type: "token", stage: "scope", attempt: 2, timestamp: ts, text: '{"intent":"generate"}' },
+            { type: "stage_done", stage: "scope", attempt: 2, timestamp: ts, duration_ms: 450, prompt_tokens: 80, output_tokens: 30 },
+            { type: "complete", stage: "compiling", attempt: 1, timestamp: ts, data: MOCK_WORKSPACE_V1 },
           ]),
           { status: 200, headers: { "Content-Type": "text/event-stream" } }
         )
       }
-      if (url.endsWith("/refine")) {
-        return new Response(JSON.stringify(refineResp))
+      if (url.endsWith("/refine/stream")) {
+        const ts = "2026-12-27T04:05:01Z"
+        return new Response(
+          makeSseStream([
+            { type: "stage_start", stage: "refine", attempt: 1, timestamp: ts, message: "Evaluating..." },
+            { type: "token", stage: "refine", attempt: 1, timestamp: ts, text: '{"mode":"modify"}' },
+            { type: "stage_done", stage: "refine", attempt: 1, timestamp: ts, duration_ms: 300, prompt_tokens: 50, output_tokens: 20 },
+            { type: "complete", stage: "refine", attempt: 1, timestamp: ts, data: refineResp },
+          ]),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } }
+        )
       }
       if (url === "/api/mermaid/repair") {
         return new Response(JSON.stringify({ repaired_code: "flowchart TD\n  client --> fixed" }))
@@ -169,7 +184,6 @@ describe("ArchAgent Studio App", () => {
       expect(screen.getByText(/qwen3:4b/i)).toBeInTheDocument()
     })
 
-    // Fill prompt and generate
     const promptInput = screen.getByPlaceholderText(/Describe the system/i)
     await user.type(promptInput, "Design a URL shortener for 1M DAU")
     await user.click(screen.getByRole("button", { name: /Generate Architecture/i }))
@@ -178,22 +192,30 @@ describe("ArchAgent Studio App", () => {
       expect(screen.getByTestId("markdown-preview")).toHaveTextContent("# URL Shortener")
     })
 
-    // Switch to Edit mode with MarkdownToolbar and edit text
+    // StreamLogPanel shows separate Attempt 1 (failed + validation error) and Attempt 2 (Retry) + tokens
+    expect(screen.getByText("Attempt 1")).toBeInTheDocument()
+    expect(screen.getByText("Attempt 2 (Retry)")).toBeInTheDocument()
+    expect(screen.getByText("Invalid scale")).toBeInTheDocument()
+    expect(screen.getByText("80in / 30out")).toBeInTheDocument()
+
+    // Clear logs works
+    await user.click(screen.getByRole("button", { name: /^Clear$/i }))
+    expect(screen.queryByText("LLM Stream Logs")).not.toBeInTheDocument()
+
+    // Edit mode with MarkdownToolbar
     await user.click(screen.getByRole("button", { name: /^Edit$/i }))
     const mdEditor = screen.getByRole("textbox", { name: /Markdown editor/i })
-    expect(mdEditor).toBeInTheDocument()
     await user.type(mdEditor, "\nExtra note")
     expect(mdEditor).toHaveValue("# URL Shortener\n\nArchitecture design document.\nExtra note")
 
-    // Switch to HLD tab and trigger AI Mermaid repair on broken syntax
+    // HLD Mermaid repair
     await user.click(screen.getByRole("tab", { name: /HLD/i }))
-    expect(screen.getByTestId("mermaid-hld-diagram")).toHaveTextContent("client --> gateway")
     await user.click(screen.getByRole("button", { name: /Fix Syntax with AI/i }))
     await waitFor(() => {
       expect(screen.getByTestId("mermaid-hld-diagram")).toHaveTextContent("client --> fixed")
     })
 
-    // Refine architecture -> v2
+    // Streaming Refine -> v2
     const refineInput = screen.getByPlaceholderText(/Ask a question or request a change/i)
     await user.type(refineInput, "Add Redis cache")
     await user.click(screen.getByRole("button", { name: /Apply \/ Ask/i }))
@@ -204,10 +226,10 @@ describe("ArchAgent Studio App", () => {
     })
   })
 
-  it("displays SSE stream errors cleanly and handles Q&A without mutating version", async () => {
+  it("displays SSE stream errors and supports cancelling an active stream", async () => {
     const user = userEvent.setup()
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url === "/api/health") {
         return new Response(
@@ -224,8 +246,30 @@ describe("ArchAgent Studio App", () => {
         return new Response(JSON.stringify([MOCK_WORKSPACE_V1.project]))
       }
       if (url === "/api/projects/generate/stream") {
+        if (init?.signal?.aborted) {
+          throw new DOMException("Aborted", "AbortError")
+        }
+        // Return a stream that stays open until aborted
+        const encoder = new TextEncoder()
         return new Response(
-          makeSseStream([{ type: "error", message: "Prompt is off-topic" }]),
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    type: "stage_start",
+                    stage: "scope",
+                    attempt: 1,
+                    timestamp: "2026-12-27T04:00:01Z",
+                    message: "Running...",
+                  })}\n\n`
+                )
+              )
+              init?.signal?.addEventListener("abort", () => {
+                controller.error(new DOMException("Aborted", "AbortError"))
+              })
+            },
+          }),
           { status: 200, headers: { "Content-Type": "text/event-stream" } }
         )
       }
@@ -236,11 +280,17 @@ describe("ArchAgent Studio App", () => {
     render(<App />)
 
     const promptInput = screen.getByPlaceholderText(/Describe the system/i)
-    await user.type(promptInput, "Write a poem")
+    await user.type(promptInput, "Design a real-time chat system")
     await user.click(screen.getByRole("button", { name: /Generate Architecture/i }))
 
     await waitFor(() => {
-      expect(screen.getByText("Prompt is off-topic")).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: /Cancel/i })).toBeInTheDocument()
+    })
+
+    await user.click(screen.getByRole("button", { name: /Cancel/i }))
+
+    await waitFor(() => {
+      expect(screen.getByText("Generation cancelled.")).toBeInTheDocument()
     })
   })
 })

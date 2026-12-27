@@ -73,9 +73,45 @@ export interface HealthStatus {
   available_models: string[]
 }
 
-export interface StreamProgressEvent {
-  type: "progress" | "complete" | "error"
-  stage?: string
+export type StreamEventType =
+  | "stage_start"
+  | "token"
+  | "validation_error"
+  | "retry"
+  | "stage_done"
+  | "complete"
+  | "error"
+
+export interface StreamEvent<TData = unknown> {
+  type: StreamEventType
+  stage: string
+  attempt: number
+  timestamp: string
   message?: string
-  data?: ProjectWorkspaceResponse
+  text?: string
+  error?: string
+  duration_ms?: number
+  prompt_tokens?: number
+  output_tokens?: number
+  data?: TData
+}
+
+export interface AttemptLog {
+  attempt: number
+  rawOutput: string
+  validationError?: string
+  status: "running" | "failed" | "done"
+}
+
+export interface StageLog {
+  id: string
+  stage: string
+  status: "running" | "retrying" | "done" | "error"
+  startedAtMs: number
+  endedAtMs?: number
+  durationMs?: number
+  promptTokens?: number
+  outputTokens?: number
+  message?: string
+  attempts: AttemptLog[]
 }
