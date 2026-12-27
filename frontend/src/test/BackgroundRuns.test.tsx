@@ -1,3 +1,4 @@
+import * as React from "react"
 import { fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { createMemoryRouter, RouterProvider } from "react-router-dom"
@@ -270,5 +271,57 @@ describe("Background Runs, Project Filters, Theme, and Assumptions", () => {
     await waitFor(() => {
       expect(cancelCalled).toBe(true)
     })
+  })
+
+  it("streams live shadcn Trace tokens and reasoning under React.StrictMode and auto-expands active stage", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === "/api/health") {
+        return new Response(
+          JSON.stringify({ status: "ok", db: "ok", ollama: "ok", ollama_model: "qwen3:4b", available_models: ["qwen3:4b"] })
+        )
+      }
+      if (url === `/api/projects/${ACTIVE_PROJ.id}`) {
+        return new Response(
+          JSON.stringify({
+            project: ACTIVE_PROJ,
+            version: null,
+            versions: [],
+            artifacts: null,
+            active_run: ACTIVE_PROJ.latest_run,
+            runs: [ACTIVE_PROJ.latest_run],
+          })
+        )
+      }
+      if (url.startsWith(`/api/runs/${ACTIVE_PROJ.latest_run!.id}/stream`)) {
+        const ts = "2026-12-27T05:00:05Z"
+        const encoder = new TextEncoder()
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const evt of [
+              { id: 1, type: "stage_start", stage: "erd", agent: "data_modeler", attempt: 1, timestamp: ts, message: "Modeling PostgreSQL tables..." },
+              { id: 2, type: "thinking", stage: "erd", agent: "data_modeler", attempt: 1, timestamp: ts, text: "Designing orders and users FKs" },
+              { id: 3, type: "token", stage: "erd", agent: "data_modeler", attempt: 1, timestamp: ts, text: '{"tables":["orders"]}' },
+            ]) {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify(evt)}\n\n`))
+            }
+          },
+        })
+        return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } })
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const router = createMemoryRouter(routeConfig, { initialEntries: [`/projects/${ACTIVE_PROJ.id}`] })
+    render(
+      <React.StrictMode>
+        <RouterProvider router={router} />
+      </React.StrictMode>
+    )
+
+    // Even under StrictMode unmount/remount, stream connects and auto-opens active shadcn Trace step
+    expect(await screen.findByText("Designing orders and users FKs")).toBeVisible()
+    expect(await screen.findByText('{"tables":["orders"]}')).toBeVisible()
   })
 })

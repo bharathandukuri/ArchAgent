@@ -82,6 +82,38 @@ function formatDuration(stage: StageLog, nowMs: number): string {
   return `${Math.max(0, (end - stage.startedAtMs) / 1000).toFixed(1)}s`
 }
 
+function StreamingCodeBlock({ value, isStreaming }: { value: string; isStreaming: boolean }) {
+  const preRef = React.useRef<HTMLPreElement | null>(null)
+  const pinnedRef = React.useRef(true)
+
+  React.useEffect(() => {
+    if (!isStreaming || !pinnedRef.current || !preRef.current) return
+    preRef.current.scrollTop = preRef.current.scrollHeight
+  }, [value, isStreaming])
+
+  return (
+    <CodeBlock size="sm">
+      <CodeBlockHeader>
+        <CodeBlockTitle>Raw JSON Output</CodeBlockTitle>
+        <CodeBlockActions>
+          <CodeBlockCopyButton value={value} />
+        </CodeBlockActions>
+      </CodeBlockHeader>
+      <CodeBlockContent
+        ref={preRef}
+        wrap
+        onScroll={(e) => {
+          const el = e.currentTarget
+          pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+        }}
+        className="max-h-40 text-[11px]"
+      >
+        {value}
+      </CodeBlockContent>
+    </CodeBlock>
+  )
+}
+
 export function AgentTracePanel({
   stages,
   isRunning,
@@ -98,6 +130,13 @@ export function AgentTracePanel({
 }: AgentTracePanelProps) {
   const [nowMs, setNowMs] = React.useState(() => Date.now())
   const [copied, setCopied] = React.useState(false)
+  const [openOverrides, setOpenOverrides] = React.useState<Record<string, boolean>>({})
+
+  React.useEffect(() => {
+    if (stages.length === 0) {
+      setOpenOverrides({})
+    }
+  }, [stages.length])
 
   React.useEffect(() => {
     if (!isRunning) return
@@ -233,8 +272,16 @@ export function AgentTracePanel({
             .filter(Boolean)
             .join("\n\n")
 
+          const isExpanded = openOverrides[stage.id] ?? (isStepRunning || isError)
+
           return (
-            <TraceCollapsible key={stage.id} defaultOpen={isError}>
+            <TraceCollapsible
+              key={stage.id}
+              open={isExpanded}
+              onOpenChange={(nextOpen) =>
+                setOpenOverrides((prev) => ({ ...prev, [stage.id]: nextOpen }))
+              }
+            >
               <TraceCollapsibleTrigger className="w-full justify-between">
                 <TraceLine
                   status={isError ? "error" : isStepRunning ? "running" : undefined}
@@ -313,17 +360,10 @@ export function AgentTracePanel({
                     ) : null}
 
                     {att.rawOutput ? (
-                      <CodeBlock size="sm">
-                        <CodeBlockHeader>
-                          <CodeBlockTitle>Raw JSON Output</CodeBlockTitle>
-                          <CodeBlockActions>
-                            <CodeBlockCopyButton value={att.rawOutput} />
-                          </CodeBlockActions>
-                        </CodeBlockHeader>
-                        <CodeBlockContent wrap className="max-h-40 text-[11px]">
-                          {att.rawOutput}
-                        </CodeBlockContent>
-                      </CodeBlock>
+                      <StreamingCodeBlock
+                        value={att.rawOutput}
+                        isStreaming={isStepRunning && att.status === "running"}
+                      />
                     ) : null}
                   </div>
                 ))}

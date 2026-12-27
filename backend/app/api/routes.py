@@ -690,6 +690,11 @@ async def stream_run_events(
     return StreamingResponse(
         request.app.state.run_manager.subscribe_and_replay(run_id, after_id=cursor),
         media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

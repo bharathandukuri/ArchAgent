@@ -42,6 +42,11 @@ export function reduceStreamEvent(prev: StageLog[], evt: StreamEvent): StageLog[
             status: "error",
             endedAtMs: nowMs,
             message: evt.message,
+            attempts: s.attempts.map((a) =>
+              a.attempt === (evt.attempt || 1)
+                ? { ...a, validationError: evt.message || a.validationError || "Error", status: "failed" as const }
+                : a
+            ),
           }
         : s
     )

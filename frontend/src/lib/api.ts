@@ -414,10 +414,11 @@ export async function streamBackgroundRun(
 
   while (true) {
     const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
+    if (value) {
+      buffer += decoder.decode(value, { stream: !done })
+    }
     const lines = buffer.split("\n")
-    buffer = lines.pop() ?? ""
+    buffer = done ? "" : (lines.pop() ?? "")
     for (const rawLine of lines) {
       const line = rawLine.trim()
       if (!line.startsWith("data: ")) continue
@@ -430,6 +431,7 @@ export async function streamBackgroundRun(
         finalResult = event.data
       }
     }
+    if (done) break
   }
   return finalResult
 }

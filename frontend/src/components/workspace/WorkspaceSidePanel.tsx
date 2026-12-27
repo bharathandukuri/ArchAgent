@@ -310,7 +310,7 @@ export function WorkspaceSidePanel({
             onClick={() => setMobileOpen(true)}
           >
             <MessageSquareIcon className="size-4" />
-            Chat &amp; Trace
+            {busy ? `Live (${progress ?? 0}%)` : "Chat & Trace"}
           </Button>
         </div>
 

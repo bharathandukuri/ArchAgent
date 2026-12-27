@@ -170,8 +170,29 @@ export function ProjectWorkspacePage() {
     applyEvent,
     clear: clearLogs,
   } = useStreamLogs()
+  const STAGE_PROGRESS_MAP: Record<string, number> = React.useMemo(
+    () => ({
+      scope: 15,
+      operations: 30,
+      hld: 45,
+      erd: 60,
+      lld: 72,
+      api: 84,
+      narrative: 92,
+      review: 96,
+      compiling: 100,
+      refine: 90,
+      scale_plan: 90,
+    }),
+    []
+  )
   const abortRef = React.useRef<AbortController | null>(null)
   const attachedRunIdRef = React.useRef<string | null>(null)
+  const lastEventRef = React.useRef<{ runId: string; replay: number; lastId: number }>({
+    runId: "",
+    replay: -1,
+    lastId: 0,
+  })
 
   const editorRef = React.useRef<HTMLTextAreaElement>(null)
   const { adapter, stats, onChange: handleMarkdownChange, textareaProps } =
@@ -197,7 +218,7 @@ export function ProjectWorkspacePage() {
     const run = workspace?.active_run
     if (!run) return
     const isRunning = run.status === "queued" || run.status === "generating"
-    const runKey = `${run.id}:${replayTrigger}:${run.status}`
+    const runKey = `${run.id}:${replayTrigger}:${isRunning ? "live" : run.status}`
     if (attachedRunIdRef.current === runKey) return
     attachedRunIdRef.current = runKey
 
@@ -208,7 +229,12 @@ export function ProjectWorkspacePage() {
 
     async function syncRun() {
       if (!run) return
-      clearLogs()
+      const isNewCursor =
+        lastEventRef.current.runId !== run.id || lastEventRef.current.replay !== replayTrigger
+      if (isNewCursor) {
+        lastEventRef.current = { runId: run.id, replay: replayTrigger, lastId: 0 }
+        clearLogs()
+      }
       if (isRunning) {
         setAiBusy(true)
         setAiError(null)
@@ -216,16 +242,26 @@ export function ProjectWorkspacePage() {
           const resultData = await streamBackgroundRun(
             run.id,
             (evt) => {
+              if (typeof evt.id === "number" && evt.id > lastEventRef.current.lastId) {
+                lastEventRef.current.lastId = evt.id
+              }
               applyEvent(evt)
-              if (evt.type === "stage_start") {
+              if (evt.type === "stage_start" || evt.type === "retry") {
                 setLiveRun((prev) =>
                   prev
                     ? { ...prev, status: "generating", current_agent: evt.agent ?? evt.stage }
                     : prev
                 )
+              } else if (evt.type === "stage_done") {
+                const nextPct = STAGE_PROGRESS_MAP[evt.stage]
+                if (nextPct !== undefined) {
+                  setLiveRun((prev) =>
+                    prev ? { ...prev, progress: Math.max(prev.progress ?? 0, nextPct) } : prev
+                  )
+                }
               }
             },
-            { afterId: 0, signal: controller.signal }
+            { afterId: lastEventRef.current.lastId, signal: controller.signal }
           )
           if (cancelled) return
           if (resultData && "proposal" in resultData && resultData.proposal) {
@@ -259,6 +295,7 @@ export function ProjectWorkspacePage() {
           if (cancelled) return
           setLiveRun(detail)
           setAiError(detail.error_message)
+          clearLogs()
           for (const ev of detail.events) {
             applyEvent(ev)
           }
@@ -272,8 +309,20 @@ export function ProjectWorkspacePage() {
     return () => {
       cancelled = true
       controller.abort()
+      if (attachedRunIdRef.current === runKey) {
+        attachedRunIdRef.current = null
+      }
     }
-  }, [workspace?.active_run, replayTrigger, applyEvent, clearLogs, reload, showToast, setStages])
+  }, [
+    workspace?.active_run,
+    replayTrigger,
+    applyEvent,
+    clearLogs,
+    reload,
+    showToast,
+    setStages,
+    STAGE_PROGRESS_MAP,
+  ])
 
   React.useEffect(() => {
     if (!displayArtifacts) return
