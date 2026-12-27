@@ -12,7 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.compilers import compile_all
-from app.db.models import Project, SpecVersion
+from app.db.models import AgentRun, Project, SpecVersion
 from app.db.repository import ProjectRepository
 from app.db.session import get_db_session
 from app.llm.ollama_client import OllamaClient, OllamaUnavailableError
@@ -36,6 +36,19 @@ class GenerateRequest(BaseModel):
     prompt: str = Field(min_length=5, max_length=4000)
     scale_overrides: UserGivenScale | ScaleMetrics | None = None
     model: str | None = None
+    agent_models: dict[str, str] | None = None
+
+
+class StartProjectRunRequest(BaseModel):
+    kind: str = Field(pattern="^(regenerate|refine|plan_scale)$")
+    prompt: str = Field(default="", max_length=4000)
+    base_version_num: int | None = None
+    propose: bool = True
+    multiplier: int | None = Field(default=None, ge=2, le=1000)
+    target_dau: int | None = Field(default=None, ge=1)
+    scale_overrides: UserGivenScale | ScaleMetrics | None = None
+    model: str | None = None
+    agent_models: dict[str, str] | None = None
 
 
 class UpdateAssumptionsRequest(BaseModel):
@@ -135,12 +148,39 @@ class RegenerateRequest(BaseModel):
     model: str | None = None
 
 
+class AgentRunSummaryOut(BaseModel):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    kind: str
+    status: str
+    user_prompt: str
+    current_agent: str | None = None
+    failed_agent: str | None = None
+    progress: int = 0
+    error_message: str | None = None
+    created_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+class AgentRunDetailOut(AgentRunSummaryOut):
+    result_data: dict[str, Any] | None = None
+    events: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class RunStartedResponse(BaseModel):
+    project: "ProjectSummaryOut"
+    run: AgentRunSummaryOut
+
+
 class ProjectSummaryOut(BaseModel):
     id: uuid.UUID
     title: str
     slug: str
+    status: str = "ready"
     prompt_excerpt: str
     latest_version_num: int
+    latest_run: AgentRunSummaryOut | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -168,9 +208,11 @@ class SpecVersionOut(BaseModel):
 
 class ProjectWorkspaceResponse(BaseModel):
     project: ProjectSummaryOut
-    version: SpecVersionOut
-    versions: list[SpecVersionSummaryOut]
-    artifacts: CompiledArtifacts
+    version: SpecVersionOut | None = None
+    versions: list[SpecVersionSummaryOut] = Field(default_factory=list)
+    artifacts: CompiledArtifacts | None = None
+    active_run: AgentRunSummaryOut | None = None
+    runs: list[AgentRunSummaryOut] = Field(default_factory=list)
 
 
 class RefineResponse(BaseModel):
@@ -193,17 +235,41 @@ def _get_pipeline(request: Request) -> ArchPipeline:
     return ArchPipeline(client=client, settings=settings)
 
 
+def _to_run_summary(run: AgentRun) -> AgentRunSummaryOut:
+    return AgentRunSummaryOut(
+        id=run.id,
+        project_id=run.project_id,
+        kind=run.kind,
+        status=run.status,
+        user_prompt=run.user_prompt,
+        current_agent=run.current_agent,
+        failed_agent=run.failed_agent,
+        progress=run.progress,
+        error_message=run.error_message,
+        created_at=run.created_at,
+        started_at=run.started_at,
+        finished_at=run.finished_at,
+    )
+
+
 def _to_project_summary(project: Project) -> ProjectSummaryOut:
     latest_num = max((v.version_num for v in project.versions), default=0)
-    raw_prompt = project.versions[0].user_prompt if project.versions else ""
+    latest_run_obj = project.runs[-1] if getattr(project, "runs", None) else None
+    raw_prompt = (
+        project.versions[0].user_prompt
+        if project.versions
+        else (latest_run_obj.user_prompt if latest_run_obj is not None else "")
+    )
     clean_prompt = " ".join(raw_prompt.split())
     excerpt = f"{clean_prompt[:157]}..." if len(clean_prompt) > 160 else clean_prompt
     return ProjectSummaryOut(
         id=project.id,
         title=project.title,
         slug=project.slug,
+        status=getattr(project, "status", "ready") or "ready",
         prompt_excerpt=excerpt,
         latest_version_num=latest_num,
+        latest_run=_to_run_summary(latest_run_obj) if latest_run_obj is not None else None,
         created_at=project.created_at,
         updated_at=project.updated_at,
     )
@@ -223,7 +289,24 @@ def _to_version_out(v: SpecVersion) -> SpecVersionOut:
     )
 
 
-def _build_workspace_response(project: Project, target_version: SpecVersion) -> ProjectWorkspaceResponse:
+def _build_workspace_response(
+    project: Project, target_version: SpecVersion | None
+) -> ProjectWorkspaceResponse:
+    runs_list = [_to_run_summary(r) for r in (getattr(project, "runs", None) or [])]
+    active_run = next(
+        (r for r in reversed(runs_list) if r.status in ("queued", "generating")),
+        runs_list[-1] if runs_list else None,
+    )
+    if target_version is None:
+        return ProjectWorkspaceResponse(
+            project=_to_project_summary(project),
+            version=None,
+            versions=[],
+            artifacts=None,
+            active_run=active_run,
+            runs=runs_list,
+        )
+
     spec = ArchitectureSpec.model_validate(target_version.arch_spec)
     artifacts = compile_all(spec)
     return ProjectWorkspaceResponse(
@@ -241,6 +324,8 @@ def _build_workspace_response(project: Project, target_version: SpecVersion) -> 
             for v in project.versions
         ],
         artifacts=artifacts,
+        active_run=active_run,
+        runs=runs_list,
     )
 
 
@@ -489,6 +574,148 @@ async def merge_projects(
     return _build_workspace_response(merged, merged.versions[-1])
 
 
+@router.post("/runs/generate", response_model=RunStartedResponse, status_code=status.HTTP_202_ACCEPTED)
+async def enqueue_generate_run(
+    body: GenerateRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> RunStartedResponse:
+    repo = ProjectRepository(session)
+    req_payload = {
+        "scale_overrides": body.scale_overrides.model_dump(mode="json") if body.scale_overrides else None,
+        "model": body.model,
+        "agent_models": body.agent_models,
+    }
+    project, run = await repo.create_queued_project_and_run(
+        user_prompt=body.prompt,
+        kind="generate",
+        request_payload=req_payload,
+    )
+    reloaded = await repo.get_project(project.id)
+    assert reloaded is not None
+    await request.app.state.run_manager.enqueue(run.id)
+    return RunStartedResponse(
+        project=_to_project_summary(reloaded),
+        run=_to_run_summary(run),
+    )
+
+
+@router.post("/projects/{project_id}/runs", response_model=RunStartedResponse, status_code=status.HTTP_202_ACCEPTED)
+async def enqueue_project_run(
+    project_id: uuid.UUID,
+    body: StartProjectRunRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> RunStartedResponse:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    if body.kind in ("refine", "plan_scale") and not project.versions:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Cannot refine or scale a project before version 1 exists",
+        )
+    user_prompt = body.prompt.strip()
+    if body.kind == "plan_scale" and not user_prompt:
+        label = f"{body.multiplier}x" if body.multiplier else f"{body.target_dau} DAU"
+        user_prompt = f"Plan for scale: {label}"
+    elif not user_prompt:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="prompt is required")
+
+    req_payload = {
+        "base_version_num": body.base_version_num,
+        "propose": body.propose,
+        "multiplier": body.multiplier,
+        "target_dau": body.target_dau,
+        "scale_overrides": body.scale_overrides.model_dump(mode="json") if body.scale_overrides else None,
+        "model": body.model,
+        "agent_models": body.agent_models,
+    }
+    run = await repo.create_run_for_project(
+        project=project,
+        kind=body.kind,
+        user_prompt=user_prompt,
+        request_payload=req_payload,
+    )
+    reloaded = await repo.get_project(project_id)
+    assert reloaded is not None
+    await request.app.state.run_manager.enqueue(run.id)
+    return RunStartedResponse(
+        project=_to_project_summary(reloaded),
+        run=_to_run_summary(run),
+    )
+
+
+@router.get("/runs/{run_id}", response_model=AgentRunDetailOut)
+async def get_run_detail(
+    run_id: uuid.UUID,
+    after_id: int = 0,
+    session: AsyncSession = Depends(get_db_session),
+) -> AgentRunDetailOut:
+    repo = ProjectRepository(session)
+    run = await repo.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found")
+    events = await repo.get_run_events(run_id, after_id=after_id)
+    from app.runs.manager import RunManager
+
+    summary = _to_run_summary(run)
+    return AgentRunDetailOut(
+        **summary.model_dump(),
+        result_data=run.result_data,
+        events=[RunManager._serialize_db_event(e) for e in events],
+    )
+
+
+@router.get("/runs/{run_id}/stream")
+async def stream_run_events(
+    run_id: uuid.UUID,
+    request: Request,
+    after_id: int = 0,
+    session: AsyncSession = Depends(get_db_session),
+) -> StreamingResponse:
+    repo = ProjectRepository(session)
+    run = await repo.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found")
+
+    header_last = request.headers.get("last-event-id")
+    cursor = int(header_last) if header_last and header_last.isdigit() else after_id
+    return StreamingResponse(
+        request.app.state.run_manager.subscribe_and_replay(run_id, after_id=cursor),
+        media_type="text/event-stream",
+    )
+
+
+@router.post("/runs/{run_id}/cancel", response_model=AgentRunSummaryOut)
+async def cancel_background_run(
+    run_id: uuid.UUID,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> AgentRunSummaryOut:
+    repo = ProjectRepository(session)
+    run = await repo.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found")
+    await request.app.state.run_manager.cancel_run(run_id)
+    updated = await repo.get_run(run_id)
+    assert updated is not None
+    return _to_run_summary(updated)
+
+
+@router.post("/runs/{run_id}/retry", response_model=AgentRunSummaryOut)
+async def retry_background_run(
+    run_id: uuid.UUID,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> AgentRunSummaryOut:
+    retried = await request.app.state.run_manager.retry_run(run_id)
+    if retried is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found")
+    return _to_run_summary(retried)
+
+
 @router.get("/projects/{project_id}", response_model=ProjectWorkspaceResponse)
 async def get_project(
     project_id: uuid.UUID,
@@ -496,9 +723,10 @@ async def get_project(
 ) -> ProjectWorkspaceResponse:
     repo = ProjectRepository(session)
     project = await repo.get_project(project_id)
-    if project is None or not project.versions:
+    if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
-    return _build_workspace_response(project, project.versions[-1])
+    latest_v = project.versions[-1] if project.versions else None
+    return _build_workspace_response(project, latest_v)
 
 
 @router.patch("/projects/{project_id}", response_model=ProjectSummaryOut)

@@ -1,0 +1,152 @@
+import asyncio
+import json
+
+import httpx
+import pytest
+import respx
+
+from app.main import create_app
+
+
+def _ndjson(obj: dict) -> httpx.Response:
+    text = json.dumps(obj)
+    chunks = [
+        {"model": "qwen3:4b", "message": {"role": "assistant", "content": text}, "done": False},
+        {
+            "model": "qwen3:4b",
+            "message": {"role": "assistant", "content": ""},
+            "done": True,
+            "done_reason": "stop",
+            "prompt_eval_count": 40,
+            "eval_count": 20,
+        },
+    ]
+    return httpx.Response(200, content="\n".join(json.dumps(c) for c in chunks) + "\n")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_background_run_lifecycle_replay_and_retry_from_failed_agent(test_settings, sample_spec):
+    app = create_app(test_settings)
+
+    scope_payload = {
+        "intent": "generate",
+        "title": sample_spec.title,
+        "summary": sample_spec.summary,
+        "user_scale": {"dau": 100_000},
+        "workload_needs": [],
+        "constraints": [],
+    }
+    ops_payload = {
+        "actors": sample_spec.actors,
+        "proposed_dau": 50_000,
+        "proposed_dau_reason": "Default",
+        "operations": [op.model_dump() for op in sample_spec.operations],
+    }
+
+    # Attempt 1 fails permanently inside Data Modeler (hld succeeded and is checkpointed!)
+    # Retries on Data Modeler exhaust (1 + 2 = 3 calls fail) -> fails at data_modeler
+    # Then retry_run resumes from checkpoint (skips scope, operations, hld!) and finishes!
+    calls: list[str] = []
+    bad_erd = {"tables": []}
+    responses = [
+        _ndjson(scope_payload),
+        _ndjson(ops_payload),
+        _ndjson(sample_spec.hld.model_dump()),
+        _ndjson(bad_erd),
+        _ndjson(bad_erd),
+        _ndjson(bad_erd),
+        # On retry after checkpoint: starts straight at data_modeler!
+        _ndjson(sample_spec.erd.model_dump()),
+        _ndjson(sample_spec.lld.model_dump()),
+        _ndjson(sample_spec.api.model_dump()),
+        _ndjson({"tradeoffs": sample_spec.tradeoffs, "risks": sample_spec.risks}),
+        _ndjson({"approved": True, "findings": []}),
+    ]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(req.content.decode())["messages"][0]["content"])
+        return responses[len(calls) - 1]
+
+    respx.post("http://localhost:11434/api/chat").mock(side_effect=handler)
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            # 1. Enqueue background run -> saves project immediately as queued
+            start_resp = await client.post("/api/runs/generate", json={"prompt": "Design a URL shortener"})
+            assert start_resp.status_code == 202
+            started = start_resp.json()
+            assert started["project"]["status"] == "queued"
+            run_id = started["run"]["id"]
+            pid = started["project"]["id"]
+
+            # Wait for failure on data_modeler
+            for _ in range(60):
+                detail = (await client.get(f"/api/runs/{run_id}")).json()
+                if detail["status"] == "failed":
+                    break
+                await asyncio.sleep(0.05)
+
+            assert detail["status"] == "failed"
+            assert detail["failed_agent"] == "data_modeler"
+            assert len(detail["events"]) > 0
+
+            # 2. Retry run from failed agent -> skips scope, operations, hld (only 5 more LLM calls!)
+            calls_before_retry = len(calls)
+            retry_resp = await client.post(f"/api/runs/{run_id}/retry")
+            assert retry_resp.status_code == 200
+            assert retry_resp.json()["status"] == "queued"
+
+            for _ in range(60):
+                detail = (await client.get(f"/api/runs/{run_id}")).json()
+                if detail["status"] == "ready":
+                    break
+                await asyncio.sleep(0.05)
+
+            assert detail["status"] == "ready"
+            assert detail["progress"] == 100
+            # Verify early agents were NOT re-invoked (only erd, lld, api, narrative, reviewer = 5 LLM calls)
+            assert len(calls) - calls_before_retry == 5
+
+            # 3. Replay stream after event cursor returns remaining events cleanly
+            first_ev_id = detail["events"][0]["id"]
+            stream_resp = await client.get(f"/api/runs/{run_id}/stream?after_id={first_ev_id}")
+            assert stream_resp.status_code == 200
+            replayed = [
+                json.loads(line.removeprefix("data: "))
+                for line in stream_resp.text.splitlines()
+                if line.startswith("data: ")
+            ]
+            assert len(replayed) == len(detail["events"]) - 1
+            assert replayed[-1]["type"] == "complete"
+
+            # Project is ready with v1
+            ws = (await client.get(f"/api/projects/{pid}")).json()
+            assert ws["project"]["status"] == "ready"
+            assert ws["version"]["version_num"] == 1
+
+
+@pytest.mark.asyncio
+async def test_unfinished_runs_marked_interrupted_on_server_restart(test_settings):
+    app1 = create_app(test_settings)
+    async with app1.router.lifespan_context(app1):
+        from app.db.repository import ProjectRepository
+
+        async with app1.state.session_factory() as s:
+            repo = ProjectRepository(s)
+            proj, run = await repo.create_queued_project_and_run(user_prompt="Interrupted app")
+            run_id = run.id
+            pid = proj.id
+
+    # Simulate server restart by booting new app lifespan on same DB
+    app2 = create_app(test_settings)
+    async with app2.router.lifespan_context(app2):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app2), base_url="http://testserver"
+        ) as client:
+            detail = (await client.get(f"/api/runs/{run_id}")).json()
+            assert detail["status"] == "interrupted"
+            proj_data = (await client.get(f"/api/projects/{pid}")).json()
+            assert proj_data["project"]["status"] == "interrupted"

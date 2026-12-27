@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 
 from fastapi import Request
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import Settings
@@ -18,6 +19,12 @@ def create_engine_and_sessionmaker(
 async def init_db(engine: AsyncEngine) -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.execute(
+            text(
+                "ALTER TABLE projects "
+                "ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'ready'"
+            )
+        )
 
 
 async def get_db_session(request: Request) -> AsyncIterator[AsyncSession]:

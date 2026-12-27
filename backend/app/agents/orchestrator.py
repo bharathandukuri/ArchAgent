@@ -1,4 +1,5 @@
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 import json
 from typing import Any
@@ -24,7 +25,14 @@ from app.llm.ollama_client import OllamaClient
 from app.schemas.mutations import MutationError, ScalePlanPayload, apply_mutations
 from app.schemas.sizing import build_initial_scale_metrics, recalculate_spec_assumptions
 from app.schemas.spec import (
+    APISpec,
     ArchitectureSpec,
+    ERDSpec,
+    HLDSpec,
+    IntentClassification,
+    LLDSpec,
+    NarrativeSpec,
+    OperationsSpec,
     ScaleMetrics,
     UserGivenScale,
 )
@@ -37,6 +45,10 @@ from app.validators.spec_validator import (
 
 class OrchestratorError(RuntimeError):
     """Raised when the multi-agent orchestrator cannot produce a valid architecture."""
+
+    def __init__(self, message: str, *, failed_agent: str | None = None) -> None:
+        self.failed_agent = failed_agent
+        super().__init__(message)
 
 
 @dataclass
@@ -189,34 +201,81 @@ class ArchOrchestrator:
         model: str | None = None,
         agent_models: dict[str, str] | None = None,
         on_event: EventCallback | None = None,
+        checkpoint: dict[str, Any] | None = None,
+        on_checkpoint: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> GenerateResult:
+        state = dict(checkpoint or {})
+
+        async def _save_ckpt(key: str, model_obj: BaseModel) -> None:
+            state[key] = model_obj.model_dump(mode="json")
+            if on_checkpoint is not None:
+                await on_checkpoint(dict(state))
+
+        async def _emit_resumed(stage: str, agent_name: str) -> None:
+            if on_event is not None:
+                await on_event(
+                    make_stream_event(
+                        "stage_start",
+                        stage=stage,
+                        agent=agent_name,
+                        attempt=1,
+                        message=f"Resumed {agent_name} from saved checkpoint",
+                        resumed=True,
+                    )
+                )
+                await on_event(
+                    make_stream_event(
+                        "stage_done",
+                        stage=stage,
+                        agent=agent_name,
+                        attempt=1,
+                        duration_ms=0,
+                        prompt_tokens=0,
+                        output_tokens=0,
+                        resumed=True,
+                    )
+                )
+
         try:
-            scope = await self.requirements_analyst.run(
-                self.client,
-                self.settings,
-                RequirementsAnalystInput(user_prompt=user_prompt),
-                model_override=model,
-                agent_models=agent_models,
-                on_event=on_event,
-            )
+            if "scope" in state:
+                scope = IntentClassification.model_validate(state["scope"])
+                await _emit_resumed("scope", "requirements_analyst")
+            else:
+                scope = await self.requirements_analyst.run(
+                    self.client,
+                    self.settings,
+                    RequirementsAnalystInput(user_prompt=user_prompt),
+                    model_override=model,
+                    agent_models=agent_models,
+                    on_event=on_event,
+                )
+                await _save_ckpt("scope", scope)
             if scope.intent == "off_topic":
                 hint = " ".join(scope.clarifying_questions) or scope.summary
-                raise OrchestratorError(f"Cannot generate architecture: {hint}")
+                raise OrchestratorError(
+                    f"Cannot generate architecture: {hint}",
+                    failed_agent="requirements_analyst",
+                )
 
-            ops_spec = await self.capacity_planner.run(
-                self.client,
-                self.settings,
-                CapacityPlannerInput(
-                    title=scope.title,
-                    summary=scope.summary,
-                    user_prompt=user_prompt,
-                    workload_needs=list(scope.workload_needs),
-                    constraints=list(scope.constraints),
-                ),
-                model_override=model,
-                agent_models=agent_models,
-                on_event=on_event,
-            )
+            if "ops_spec" in state:
+                ops_spec = OperationsSpec.model_validate(state["ops_spec"])
+                await _emit_resumed("operations", "capacity_planner")
+            else:
+                ops_spec = await self.capacity_planner.run(
+                    self.client,
+                    self.settings,
+                    CapacityPlannerInput(
+                        title=scope.title,
+                        summary=scope.summary,
+                        user_prompt=user_prompt,
+                        workload_needs=list(scope.workload_needs),
+                        constraints=list(scope.constraints),
+                    ),
+                    model_override=model,
+                    agent_models=agent_models,
+                    on_event=on_event,
+                )
+                await _save_ckpt("ops_spec", ops_spec)
 
             def _compute_scale(ops):
                 if isinstance(scale_overrides, ScaleMetrics):
@@ -227,84 +286,109 @@ class ArchOrchestrator:
 
             effective_scale = _compute_scale(ops_spec)
 
-            hld = await self.system_architect.run(
-                self.client,
-                self.settings,
-                SystemArchitectInput(
-                    title=scope.title,
-                    summary=scope.summary,
-                    user_prompt=user_prompt,
-                    workload_needs=list(scope.workload_needs),
-                    scale_metrics=effective_scale,
-                    operations=ops_spec.operations,
-                    actors=ops_spec.actors,
-                ),
-                model_override=model,
-                agent_models=agent_models,
-                on_event=on_event,
-            )
+            if "hld" in state:
+                hld = HLDSpec.model_validate(state["hld"])
+                await _emit_resumed("hld", "system_architect")
+            else:
+                hld = await self.system_architect.run(
+                    self.client,
+                    self.settings,
+                    SystemArchitectInput(
+                        title=scope.title,
+                        summary=scope.summary,
+                        user_prompt=user_prompt,
+                        workload_needs=list(scope.workload_needs),
+                        scale_metrics=effective_scale,
+                        operations=ops_spec.operations,
+                        actors=ops_spec.actors,
+                    ),
+                    model_override=model,
+                    agent_models=agent_models,
+                    on_event=on_event,
+                )
+                await _save_ckpt("hld", hld)
             node_ids = [n.id for n in hld.nodes]
 
-            erd = await self.data_modeler.run(
-                self.client,
-                self.settings,
-                DataModelerInput(
-                    title=scope.title,
-                    summary=scope.summary,
-                    node_ids=node_ids,
-                    operations=ops_spec.operations,
-                    scale_metrics=effective_scale,
-                    workload_needs=list(scope.workload_needs),
-                ),
-                model_override=model,
-                agent_models=agent_models,
-                on_event=on_event,
-            )
+            if "erd" in state:
+                erd = ERDSpec.model_validate(state["erd"])
+                await _emit_resumed("erd", "data_modeler")
+            else:
+                erd = await self.data_modeler.run(
+                    self.client,
+                    self.settings,
+                    DataModelerInput(
+                        title=scope.title,
+                        summary=scope.summary,
+                        node_ids=node_ids,
+                        operations=ops_spec.operations,
+                        scale_metrics=effective_scale,
+                        workload_needs=list(scope.workload_needs),
+                    ),
+                    model_override=model,
+                    agent_models=agent_models,
+                    on_event=on_event,
+                )
+                await _save_ckpt("erd", erd)
             table_names = [t.name for t in erd.tables]
 
-            lld = await self.flow_designer.run(
-                self.client,
-                self.settings,
-                FlowDesignerInput(
-                    title=scope.title,
-                    user_prompt=user_prompt,
-                    nodes=hld.nodes,
-                    operations=ops_spec.operations,
-                    workload_needs=list(scope.workload_needs),
-                ),
-                model_override=model,
-                agent_models=agent_models,
-                on_event=on_event,
-            )
+            if "lld" in state:
+                lld = LLDSpec.model_validate(state["lld"])
+                await _emit_resumed("lld", "flow_designer")
+            else:
+                lld = await self.flow_designer.run(
+                    self.client,
+                    self.settings,
+                    FlowDesignerInput(
+                        title=scope.title,
+                        user_prompt=user_prompt,
+                        nodes=hld.nodes,
+                        operations=ops_spec.operations,
+                        workload_needs=list(scope.workload_needs),
+                    ),
+                    model_override=model,
+                    agent_models=agent_models,
+                    on_event=on_event,
+                )
+                await _save_ckpt("lld", lld)
 
-            api = await self.api_designer.run(
-                self.client,
-                self.settings,
-                APIDesignerInput(
-                    title=scope.title,
-                    user_prompt=user_prompt,
-                    node_ids=node_ids,
-                    erd=erd,
-                    operations=ops_spec.operations,
-                ),
-                model_override=model,
-                agent_models=agent_models,
-                on_event=on_event,
-            )
+            if "api" in state:
+                api = APISpec.model_validate(state["api"])
+                await _emit_resumed("api", "api_designer")
+            else:
+                api = await self.api_designer.run(
+                    self.client,
+                    self.settings,
+                    APIDesignerInput(
+                        title=scope.title,
+                        user_prompt=user_prompt,
+                        node_ids=node_ids,
+                        erd=erd,
+                        operations=ops_spec.operations,
+                    ),
+                    model_override=model,
+                    agent_models=agent_models,
+                    on_event=on_event,
+                )
+                await _save_ckpt("api", api)
 
-            narrative = await self.narrative_writer.run(
-                self.client,
-                self.settings,
-                NarrativeInput(
-                    title=scope.title,
-                    scale_metrics=effective_scale,
-                    node_ids=node_ids,
-                    table_names=table_names,
-                ),
-                model_override=model,
-                agent_models=agent_models,
-                on_event=on_event,
-            )
+            if "narrative" in state:
+                narrative = NarrativeSpec.model_validate(state["narrative"])
+                await _emit_resumed("narrative", "narrative")
+            else:
+                narrative = await self.narrative_writer.run(
+                    self.client,
+                    self.settings,
+                    NarrativeInput(
+                        title=scope.title,
+                        scale_metrics=effective_scale,
+                        node_ids=node_ids,
+                        table_names=table_names,
+                    ),
+                    model_override=model,
+                    agent_models=agent_models,
+                    on_event=on_event,
+                )
+                await _save_ckpt("narrative", narrative)
 
             spec = ArchitectureSpec(
                 title=scope.title,
@@ -382,7 +466,9 @@ class ArchOrchestrator:
                 missing_numbers=effective_scale.assumed_fields,
                 unresolved_findings=unresolved_findings,
             )
-        except (AgentExecutionError, SpecValidationError, TruncatedResponseError, MutationError) as exc:
+        except AgentExecutionError as exc:
+            raise OrchestratorError(str(exc), failed_agent=exc.agent_name) from exc
+        except (SpecValidationError, TruncatedResponseError, MutationError) as exc:
             raise OrchestratorError(str(exc)) from exc
 
     async def _dispatch_agent_updates(
@@ -590,7 +676,9 @@ class ArchOrchestrator:
                 plan_steps=plan_out.plan_steps,
                 affected_agents=list(plan_out.affected_agents),
             )
-        except (AgentExecutionError, SpecValidationError, TruncatedResponseError, MutationError) as exc:
+        except AgentExecutionError as exc:
+            raise OrchestratorError(str(exc), failed_agent=exc.agent_name) from exc
+        except (SpecValidationError, TruncatedResponseError, MutationError) as exc:
             raise OrchestratorError(str(exc)) from exc
 
     async def plan_for_scale(
@@ -619,7 +707,9 @@ class ArchOrchestrator:
                 agent_models=agent_models,
                 on_event=on_event,
             )
-        except (AgentExecutionError, SpecValidationError, TruncatedResponseError, MutationError) as exc:
+        except AgentExecutionError as exc:
+            raise OrchestratorError(str(exc), failed_agent=exc.agent_name) from exc
+        except (SpecValidationError, TruncatedResponseError, MutationError) as exc:
             raise OrchestratorError(str(exc)) from exc
 
     async def repair_mermaid(
