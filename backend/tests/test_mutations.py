@@ -7,6 +7,7 @@ from app.schemas.mutations import (
     RemoveEdgeOp,
     RemoveEndpointOp,
     RemoveNodeOp,
+    RemoveSequenceFlowOp,
     RemoveTableOp,
     UpdateScaleOp,
     UpsertEndpointOp,
@@ -69,7 +70,8 @@ def test_apply_mutations_upsert_node_and_add_edge(sample_spec):
     assert not any(n.id == "kafka_queue" for n in sample_spec.hld.nodes)
 
 
-def test_apply_mutations_remove_node_cleans_edges_and_rejects_dangling_refs(sample_spec):
+def test_apply_mutations_remove_node_cleans_edges_steps_and_endpoints(sample_spec):
+    # Removing redis_cache cleans incident edges AND sequence steps referencing redis_cache
     batch = MutationBatch(
         change_summary="Remove redis cache",
         operations=[RemoveNodeOp(node_id="redis_cache")],
@@ -77,8 +79,121 @@ def test_apply_mutations_remove_node_cleans_edges_and_rejects_dangling_refs(samp
     updated = apply_mutations(sample_spec, batch)
     assert not any(n.id == "redis_cache" for n in updated.hld.nodes)
     assert not any(e.target == "redis_cache" or e.source == "redis_cache" for e in updated.hld.edges)
-    with pytest.raises(SpecValidationError, match="redis_cache"):
-        validate_architecture_spec(updated)
+    assert all(
+        step.from_id != "redis_cache" and step.to_id != "redis_cache"
+        for flow in updated.lld.sequence_flows
+        for step in flow.steps
+    )
+    # Revalidation passes cleanly because dangling references were cleaned up
+    validate_architecture_spec(updated)
+
+    # Removing an auxiliary service cleans its edges, sequence steps, and endpoints, then revalidates
+    with_aux = apply_mutations(
+        sample_spec,
+        MutationBatch(
+            change_summary="Add analytics_svc",
+            operations=[
+                UpsertNodeOp(
+                    node=HLDNode(
+                        id="analytics_svc",
+                        label="Analytics",
+                        kind="service",
+                        technology="FastAPI",
+                        layer="compute",
+                        responsibilities=["Stats"],
+                    )
+                ),
+                AddEdgeOp(
+                    edge=HLDEdge(
+                        source="gateway", target="analytics_svc", protocol="HTTP", label="Route"
+                    )
+                ),
+                UpsertEndpointOp(
+                    endpoint=EndpointSpec(
+                        method="GET",
+                        path="/analytics",
+                        summary="Get stats",
+                        service_id="analytics_svc",
+                        tables_touched=["short_urls"],
+                    )
+                ),
+            ],
+        ),
+    )
+    validate_architecture_spec(with_aux)
+
+    removed_aux = apply_mutations(
+        with_aux,
+        MutationBatch(
+            change_summary="Remove analytics_svc",
+            operations=[RemoveNodeOp(node_id="analytics_svc")],
+        ),
+    )
+    assert not any(n.id == "analytics_svc" for n in removed_aux.hld.nodes)
+    assert not any(ep.service_id == "analytics_svc" for ep in removed_aux.api.endpoints)
+    validate_architecture_spec(removed_aux)
+
+    # Removing shortener_svc strips all its endpoints and fails revalidation
+    svc_updated = apply_mutations(
+        sample_spec,
+        MutationBatch(
+            change_summary="Remove shortener_svc",
+            operations=[RemoveNodeOp(node_id="shortener_svc")],
+        ),
+    )
+    assert svc_updated.api.endpoints == []
+    with pytest.raises(SpecValidationError):
+        validate_architecture_spec(svc_updated)
+
+
+def test_apply_mutations_remove_table_cleans_fks_and_tables_touched(sample_spec):
+    batch = MutationBatch(
+        change_summary="Remove users table",
+        operations=[RemoveTableOp(table_name="users")],
+    )
+    updated = apply_mutations(sample_spec, batch)
+    assert not any(t.name == "users" for t in updated.erd.tables)
+    short_urls = next(t for t in updated.erd.tables if t.name == "short_urls")
+    assert short_urls.foreign_keys == []
+    assert all("users" not in ep.tables_touched for ep in updated.api.endpoints)
+    validate_architecture_spec(updated)
+
+
+def test_apply_mutations_remove_sequence_flow(sample_spec):
+    # Add a second flow then remove the first
+    added = apply_mutations(
+        sample_spec,
+        MutationBatch(
+            change_summary="Add second flow",
+            operations=[
+                UpsertSequenceFlowOp(
+                    flow=SequenceFlow(
+                        name="Create Short URL",
+                        description="Create",
+                        steps=[SequenceStep(from_id="client", to_id="gateway", message="POST")],
+                    )
+                )
+            ],
+        ),
+    )
+    removed = apply_mutations(
+        added,
+        MutationBatch(
+            change_summary="Remove Resolve Short URL flow",
+            operations=[RemoveSequenceFlowOp(name="Resolve Short URL")],
+        ),
+    )
+    validate_architecture_spec(removed)
+    assert [f.name for f in removed.lld.sequence_flows] == ["Create Short URL"]
+
+    with pytest.raises(MutationError, match="Missing Flow"):
+        apply_mutations(
+            removed,
+            MutationBatch(
+                change_summary="Remove missing",
+                operations=[RemoveSequenceFlowOp(name="Missing Flow")],
+            ),
+        )
 
 
 def test_apply_mutations_remove_missing_entities_raises(sample_spec):

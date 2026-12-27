@@ -52,17 +52,21 @@ def test_compile_all_produces_consistent_artifacts(sample_spec):
     assert "varchar_255 email UK" in artifacts.erd_mermaid
     assert "users ||--o{ short_urls" in artifacts.erd_mermaid
 
-    # 4. Postgres SQL DDL
-    assert "CREATE TABLE IF NOT EXISTS users" in artifacts.sql_ddl
-    assert "CREATE TABLE IF NOT EXISTS short_urls" in artifacts.sql_ddl
-    assert "REFERENCES users(id)" in artifacts.sql_ddl
+    # 4. Postgres SQL DDL (quoted identifiers, deferred ALTER TABLE FKs)
+    assert 'CREATE TABLE IF NOT EXISTS "users"' in artifacts.sql_ddl
+    assert 'CREATE TABLE IF NOT EXISTS "short_urls"' in artifacts.sql_ddl
+    assert 'ALTER TABLE "short_urls" ADD CONSTRAINT "fk_short_urls_user_id" FOREIGN KEY ("user_id") REFERENCES "users" ("id");' in artifacts.sql_ddl
     assert "CREATE INDEX" in artifacts.sql_ddl
 
-    # 5. OpenAPI 3.1 YAML parses cleanly
+    # 5. OpenAPI 3.1 YAML parses cleanly and declares path params
     parsed_openapi = yaml.safe_load(artifacts.openapi_yaml)
     assert parsed_openapi["openapi"] == "3.1.0"
     assert "/api/v1/urls" in parsed_openapi["paths"]
     assert "post" in parsed_openapi["paths"]["/api/v1/urls"]
+    get_url_op = parsed_openapi["paths"]["/api/v1/urls/{code}"]["get"]
+    assert get_url_op["parameters"] == [
+        {"name": "code", "in": "path", "required": True, "schema": {"type": "string"}}
+    ]
 
     # 6. Markdown ADR doc includes KaTeX math, assumed scale callout, inline mermaid & tables
     md = artifacts.markdown_doc
@@ -107,4 +111,85 @@ def test_compile_erd_handles_complex_postgres_types(sample_spec):
     )
     artifacts = compile_all(sample_spec)
     assert "numeric_12_2 amount" in artifacts.erd_mermaid
-    assert "amount numeric(12, 2) NOT NULL" in artifacts.sql_ddl
+    assert '"amount" numeric(12, 2) NOT NULL' in artifacts.sql_ddl
+
+
+def test_sql_ddl_defers_fks_for_order_and_cycles_quotes_reserved_and_handles_composite_pk():
+    from app.compilers.sql_compiler import compile_sql_ddl
+    from app.schemas.spec import ERDSpec, ForeignKeySpec
+
+    # Declare child 'order' before parent 'user', include cycle, reserved names, and composite PK
+    erd = ERDSpec(
+        tables=[
+            TableSpec(
+                name="order",
+                columns=[
+                    ColumnSpec(name="id", data_type="bigint", primary_key=True),
+                    ColumnSpec(name="user", data_type="bigint", nullable=False),
+                ],
+                foreign_keys=[
+                    ForeignKeySpec(column="user", references_table="user", references_column="id")
+                ],
+            ),
+            TableSpec(
+                name="user",
+                columns=[
+                    ColumnSpec(name="id", data_type="bigint", primary_key=True),
+                    ColumnSpec(name="last_order_id", data_type="bigint", nullable=True),
+                ],
+                foreign_keys=[
+                    ForeignKeySpec(
+                        column="last_order_id", references_table="order", references_column="id"
+                    )
+                ],
+            ),
+            TableSpec(
+                name="order_item",
+                columns=[
+                    ColumnSpec(name="order_id", data_type="bigint", primary_key=True),
+                    ColumnSpec(name="product_id", data_type="bigint", primary_key=True),
+                    ColumnSpec(name="qty", data_type="int", nullable=False),
+                ],
+                foreign_keys=[],
+            ),
+        ]
+    )
+
+    ddl = compile_sql_ddl(erd)
+    # Quoted reserved identifiers
+    assert 'CREATE TABLE IF NOT EXISTS "order"' in ddl
+    assert 'CREATE TABLE IF NOT EXISTS "user"' in ddl
+    assert '"user" bigint NOT NULL' in ddl
+    # Composite primary key emitted as one table constraint, not per column
+    assert 'PRIMARY KEY ("order_id", "product_id")' in ddl
+    assert '"order_id" bigint PRIMARY KEY' not in ddl
+    # All CREATE TABLEs appear before ALTER TABLE foreign keys
+    last_create_idx = ddl.rfind("CREATE TABLE IF NOT EXISTS")
+    first_alter_idx = ddl.find("ALTER TABLE")
+    assert first_alter_idx > last_create_idx
+    assert 'ALTER TABLE "order" ADD CONSTRAINT "fk_order_user" FOREIGN KEY ("user") REFERENCES "user" ("id");' in ddl
+    assert 'ALTER TABLE "user" ADD CONSTRAINT "fk_user_last_order_id" FOREIGN KEY ("last_order_id") REFERENCES "order" ("id");' in ddl
+
+
+def test_openapi_compiler_declares_all_path_parameters():
+    from app.compilers.openapi_compiler import compile_openapi_yaml
+    from app.schemas.spec import APISpec, EndpointSpec
+
+    api = APISpec(
+        base_path="/api/v1",
+        endpoints=[
+            EndpointSpec(
+                method="GET",
+                path="/orgs/{org_id}/projects/{project_id}",
+                summary="Get org project",
+                service_id="svc",
+                tables_touched=["projects"],
+            )
+        ],
+    )
+    parsed = yaml.safe_load(compile_openapi_yaml("Demo", "Summary", api))
+    params = parsed["paths"]["/api/v1/orgs/{org_id}/projects/{project_id}"]["get"]["parameters"]
+    assert params == [
+        {"name": "org_id", "in": "path", "required": True, "schema": {"type": "string"}},
+        {"name": "project_id", "in": "path", "required": True, "schema": {"type": "string"}},
+    ]

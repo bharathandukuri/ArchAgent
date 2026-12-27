@@ -64,6 +64,11 @@ class UpsertSequenceFlowOp(BaseModel):
     flow: SequenceFlow
 
 
+class RemoveSequenceFlowOp(BaseModel):
+    op: Literal["remove_sequence_flow"] = "remove_sequence_flow"
+    name: str
+
+
 class UpdateScaleOp(BaseModel):
     op: Literal["update_scale"] = "update_scale"
     dau: int | None = None
@@ -87,6 +92,7 @@ MutationOp = Annotated[
         UpsertEndpointOp,
         RemoveEndpointOp,
         UpsertSequenceFlowOp,
+        RemoveSequenceFlowOp,
         UpdateScaleOp,
     ],
     Field(discriminator="op"),
@@ -124,6 +130,18 @@ def apply_mutations(spec: ArchitectureSpec, batch: MutationBatch) -> Architectur
             updated.hld.edges = [
                 e for e in updated.hld.edges if e.source != op.node_id and e.target != op.node_id
             ]
+            cleaned_flows: list[SequenceFlow] = []
+            for flow in updated.lld.sequence_flows:
+                remaining_steps = [
+                    s for s in flow.steps if s.from_id != op.node_id and s.to_id != op.node_id
+                ]
+                if remaining_steps:
+                    flow.steps = remaining_steps
+                    cleaned_flows.append(flow)
+            updated.lld.sequence_flows = cleaned_flows
+            updated.api.endpoints = [
+                ep for ep in updated.api.endpoints if ep.service_id != op.node_id
+            ]
 
         elif isinstance(op, AddEdgeOp):
             exists = any(
@@ -153,6 +171,12 @@ def apply_mutations(spec: ArchitectureSpec, batch: MutationBatch) -> Architectur
             updated.erd.tables = [t for t in updated.erd.tables if t.name != op.table_name]
             if len(updated.erd.tables) == before:
                 raise MutationError(f"Table not found: {op.table_name}")
+            for table in updated.erd.tables:
+                table.foreign_keys = [
+                    fk for fk in table.foreign_keys if fk.references_table != op.table_name
+                ]
+            for ep in updated.api.endpoints:
+                ep.tables_touched = [t for t in ep.tables_touched if t != op.table_name]
 
         elif isinstance(op, UpsertEndpointOp):
             idx = next(
@@ -187,6 +211,14 @@ def apply_mutations(spec: ArchitectureSpec, batch: MutationBatch) -> Architectur
                 updated.lld.sequence_flows[idx] = op.flow
             else:
                 updated.lld.sequence_flows.append(op.flow)
+
+        elif isinstance(op, RemoveSequenceFlowOp):
+            before = len(updated.lld.sequence_flows)
+            updated.lld.sequence_flows = [
+                f for f in updated.lld.sequence_flows if f.name != op.name
+            ]
+            if len(updated.lld.sequence_flows) == before:
+                raise MutationError(f"Sequence flow not found: {op.name}")
 
         elif isinstance(op, UpdateScaleOp):
             scale_data = updated.scale_metrics.model_dump()

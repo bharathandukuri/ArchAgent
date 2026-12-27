@@ -139,14 +139,16 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
             assert qa_resp.json()["mutated"] is False
             assert qa_resp.json()["version"]["version_num"] == 1
 
-            # Refine modify creates v2
+            # Refine modify creates v2 with parent_version_id == v1.id
             mod_resp = await client.post(
                 f"/api/projects/{project_id}/refine",
                 json={"query": "Keep data for 10 years", "base_version_num": 1},
             )
             assert mod_resp.status_code == 200
             assert mod_resp.json()["mutated"] is True
+            v1_id = data["version"]["id"]
             assert mod_resp.json()["version"]["version_num"] == 2
+            assert mod_resp.json()["version"]["parent_version_id"] == v1_id
             assert mod_resp.json()["version"]["arch_spec"]["scale_metrics"]["retention_years"] == 10
 
             # Fetch v1 & missing version 99 & missing project
@@ -197,3 +199,119 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
                 json={"prompt": "Write a poem about clouds"},
             )
             assert bad_gen.status_code == 422
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_refine_from_older_version_branches_parent_and_increments_latest_plus_one(
+    test_settings, sample_spec
+):
+    app = create_app(test_settings)
+    scope_payload = {
+        "intent": "generate",
+        "title": sample_spec.title,
+        "summary": sample_spec.summary,
+        "missing_numbers": [],
+        "scale_metrics": sample_spec.scale_metrics.model_dump(),
+        "clarifying_questions": [],
+    }
+    respx.post("http://localhost:11434/api/chat").mock(
+        side_effect=[
+            # v1
+            _ollama_chat_resp(scope_payload),
+            _ollama_chat_resp(sample_spec.hld.model_dump()),
+            _ollama_chat_resp(sample_spec.erd.model_dump()),
+            _ollama_chat_resp(sample_spec.lld.model_dump()),
+            _ollama_chat_resp(sample_spec.api.model_dump()),
+            _ollama_chat_resp({"tradeoffs": sample_spec.tradeoffs, "risks": sample_spec.risks}),
+            # v2 (from v1)
+            _ollama_chat_resp(
+                {
+                    "mode": "modify",
+                    "answer": "v2 retention",
+                    "mutations": {
+                        "change_summary": "v2 change",
+                        "operations": [{"op": "update_scale", "retention_years": 7}],
+                    },
+                }
+            ),
+            # v3 (refined from v1 again!)
+            _ollama_chat_resp(
+                {
+                    "mode": "modify",
+                    "answer": "v3 from v1",
+                    "mutations": {
+                        "change_summary": "v3 from v1",
+                        "operations": [{"op": "update_scale", "retention_years": 9}],
+                    },
+                }
+            ),
+        ]
+    )
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            v1_resp = (
+                await client.post("/api/projects/generate", json={"prompt": "URL shortener"})
+            ).json()
+            pid = v1_resp["project"]["id"]
+            v1_id = v1_resp["version"]["id"]
+
+            v2_resp = (
+                await client.post(
+                    f"/api/projects/{pid}/refine",
+                    json={"query": "7 years", "base_version_num": 1},
+                )
+            ).json()
+            assert v2_resp["version"]["version_num"] == 2
+            assert v2_resp["version"]["parent_version_id"] == v1_id
+
+            v3_resp = (
+                await client.post(
+                    f"/api/projects/{pid}/refine",
+                    json={"query": "9 years", "base_version_num": 1},
+                )
+            ).json()
+            assert v3_resp["version"]["version_num"] == 3
+            assert v3_resp["version"]["parent_version_id"] == v1_id
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_ollama_errors_return_503_on_rest_and_error_event_on_stream(test_settings):
+    app = create_app(test_settings)
+    respx.post("http://localhost:11434/api/chat").mock(
+        side_effect=[
+            httpx.ConnectError("Connection refused"),
+            httpx.ReadTimeout("Read timed out"),
+            httpx.ConnectError("Connection refused"),
+        ]
+    )
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            gen_err = await client.post("/api/projects/generate", json={"prompt": "Design chat app"})
+            assert gen_err.status_code == 503
+            assert "Ollama" in gen_err.json()["detail"]
+
+            repair_err = await client.post(
+                "/api/mermaid/repair", json={"code": "graph TD", "error": "syntax"}
+            )
+            assert repair_err.status_code == 503
+            assert "timed out" in repair_err.json()["detail"]
+
+            stream_err = await client.post(
+                "/api/projects/generate/stream", json={"prompt": "Design chat app"}
+            )
+            assert stream_err.status_code == 200
+            events = [
+                json.loads(line.removeprefix("data: "))
+                for line in stream_err.text.splitlines()
+                if line.startswith("data: ")
+            ]
+            assert events[-1]["type"] == "error"
+            assert "Ollama" in events[-1]["message"]

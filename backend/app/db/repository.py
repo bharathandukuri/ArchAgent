@@ -1,7 +1,7 @@
 import re
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -75,7 +75,12 @@ class ProjectRepository:
         spec: ArchitectureSpec,
         change_summary: str,
     ) -> SpecVersion:
-        next_num = parent_version.version_num + 1
+        max_res = await self.session.execute(
+            select(func.coalesce(func.max(SpecVersion.version_num), 0)).where(
+                SpecVersion.project_id == project.id
+            )
+        )
+        next_num = int(max_res.scalar_one()) + 1
         version = SpecVersion(
             project_id=project.id,
             version_num=next_num,

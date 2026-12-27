@@ -1,43 +1,58 @@
-from app.compilers.mermaid_sanitizer import sanitize_mermaid_id
 from app.schemas.spec import ERDSpec
 
 
+def _quote_ident(name: str) -> str:
+    cleaned = name.strip().replace('"', '""')
+    return f'"{cleaned}"'
+
+
 def compile_sql_ddl(erd: ERDSpec) -> str:
-    """Compile ERDSpec into PostgreSQL DDL statements."""
-    statements: list[str] = []
+    """Compile ERDSpec into PostgreSQL DDL statements with deferred foreign keys."""
+    table_statements: list[str] = []
     index_statements: list[str] = []
+    fk_statements: list[str] = []
 
     for table in erd.tables:
-        tbl_name = sanitize_mermaid_id(table.name)
-        fk_by_col = {fk.column: fk for fk in table.foreign_keys}
+        raw_tbl = table.name.strip()
+        tbl_ident = _quote_ident(raw_tbl)
+        pk_cols = [col for col in table.columns if col.primary_key]
+        is_composite_pk = len(pk_cols) > 1
         col_lines: list[str] = []
 
         for col in table.columns:
-            col_name = sanitize_mermaid_id(col.name)
-            parts = [f"  {col_name} {col.data_type}"]
-            if col.primary_key:
+            raw_col = col.name.strip()
+            col_ident = _quote_ident(raw_col)
+            parts = [f"  {col_ident} {col.data_type}"]
+            if col.primary_key and not is_composite_pk:
                 parts.append("PRIMARY KEY")
-            elif not col.nullable:
+            elif col.primary_key or not col.nullable:
                 parts.append("NOT NULL")
             if col.unique and not col.primary_key:
                 parts.append("UNIQUE")
-            if col.name in fk_by_col:
-                fk = fk_by_col[col.name]
-                ref_tbl = sanitize_mermaid_id(fk.references_table)
-                ref_col = sanitize_mermaid_id(fk.references_column)
-                parts.append(f"REFERENCES {ref_tbl}({ref_col})")
             col_lines.append(" ".join(parts))
 
-            if col.indexed and not col.primary_key and not col.unique:
-                idx_name = f"idx_{tbl_name}_{col_name}"
+            if col.indexed and not (col.primary_key and not is_composite_pk) and not col.unique:
+                idx_ident = _quote_ident(f"idx_{raw_tbl}_{raw_col}")
                 index_statements.append(
-                    f"CREATE INDEX IF NOT EXISTS {idx_name} ON {tbl_name}({col_name});"
+                    f"CREATE INDEX IF NOT EXISTS {idx_ident} ON {tbl_ident} ({col_ident});"
                 )
 
+        if is_composite_pk:
+            pk_list = ", ".join(_quote_ident(c.name.strip()) for c in pk_cols)
+            col_lines.append(f"  PRIMARY KEY ({pk_list})")
+
         body = ",\n".join(col_lines)
-        statements.append(f"CREATE TABLE IF NOT EXISTS {tbl_name} (\n{body}\n);")
+        table_statements.append(f"CREATE TABLE IF NOT EXISTS {tbl_ident} (\n{body}\n);")
 
-    if index_statements:
-        statements.extend(index_statements)
+        for fk in table.foreign_keys:
+            fk_name = _quote_ident(f"fk_{raw_tbl}_{fk.column.strip()}")
+            col_ident = _quote_ident(fk.column.strip())
+            ref_tbl_ident = _quote_ident(fk.references_table.strip())
+            ref_col_ident = _quote_ident(fk.references_column.strip())
+            fk_statements.append(
+                f"ALTER TABLE {tbl_ident} ADD CONSTRAINT {fk_name} "
+                f"FOREIGN KEY ({col_ident}) REFERENCES {ref_tbl_ident} ({ref_col_ident});"
+            )
 
-    return "\n\n".join(statements)
+    all_statements = table_statements + index_statements + fk_statements
+    return "\n\n".join(all_statements)

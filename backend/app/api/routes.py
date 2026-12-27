@@ -14,7 +14,7 @@ from app.compilers import compile_all
 from app.db.models import Project, SpecVersion
 from app.db.repository import ProjectRepository
 from app.db.session import get_db_session
-from app.llm.ollama_client import OllamaClient
+from app.llm.ollama_client import OllamaClient, OllamaUnavailableError
 from app.llm.pipeline import ArchPipeline, PipelineError
 from app.schemas.spec import ArchitectureSpec, CompiledArtifacts, ScaleMetrics
 
@@ -177,6 +177,8 @@ async def generate_project(
             scale_overrides=body.scale_overrides,
             model=body.model,
         )
+    except OllamaUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except PipelineError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
@@ -292,6 +294,8 @@ async def refine_project(
     pipeline = _get_pipeline(request)
     try:
         res = await pipeline.refine(current_spec, body.query, model=body.model)
+    except OllamaUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except PipelineError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
@@ -299,7 +303,7 @@ async def refine_project(
     if res.mutated:
         target_version = await repo.add_version(
             project=project,
-            parent_version=project.versions[-1],
+            parent_version=base_version,
             user_prompt=body.query,
             spec=res.spec,
             change_summary=res.change_summary or "Refined architecture",
@@ -323,6 +327,8 @@ async def repair_mermaid(body: MermaidRepairRequest, request: Request) -> Mermai
     pipeline = _get_pipeline(request)
     try:
         repaired = await pipeline.repair_mermaid(body.code, body.error, model=body.model)
+    except OllamaUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except PipelineError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     return MermaidRepairResponse(repaired_code=repaired)

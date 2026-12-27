@@ -239,3 +239,26 @@ async def test_ollama_client_rejects_malformed_json_and_non_object():
 
     with pytest.raises(PipelineError, match="must be an object"):
         await pipeline.repair_mermaid("graph TD", "err")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_ollama_client_raises_unavailable_on_connect_error_and_timeout():
+    from app.llm.ollama_client import OllamaUnavailableError
+
+    settings = Settings(ollama_base_url="http://localhost:11434", ollama_model="qwen3:4b")
+    client = OllamaClient(settings)
+    pipeline = ArchPipeline(client=client, settings=settings)
+
+    respx.post("http://localhost:11434/api/chat").mock(
+        side_effect=[
+            httpx.ConnectError("Connection refused"),
+            httpx.ReadTimeout("Timed out"),
+        ]
+    )
+
+    with pytest.raises(OllamaUnavailableError, match="Could not connect to Ollama"):
+        await pipeline.repair_mermaid("graph TD", "err")
+
+    with pytest.raises(OllamaUnavailableError, match="timed out"):
+        await pipeline.repair_mermaid("graph TD", "err")

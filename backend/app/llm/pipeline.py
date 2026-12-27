@@ -305,7 +305,7 @@ class ArchPipeline:
             system_prompt=(
                 "You are a software architect assisting with an existing ArchitectureSpec. "
                 "If the user asks a question, critique, or explanation without changing the design, set mode='qa' and provide 'answer' with mutations=null. "
-                "If the user requests a change (adding services, tables, endpoints, or changing scale numbers), set mode='modify' and emit named entity operations in 'mutations' (upsert_node, remove_node, add_edge, remove_edge, upsert_table, remove_table, upsert_endpoint, remove_endpoint, upsert_sequence_flow, update_scale). "
+                "If the user requests a change (adding services, tables, endpoints, or changing scale numbers), set mode='modify' and emit named entity operations in 'mutations' (upsert_node, remove_node, add_edge, remove_edge, upsert_table, remove_table, upsert_endpoint, remove_endpoint, upsert_sequence_flow, remove_sequence_flow, update_scale). "
                 "Ensure all referenced node IDs and table names remain consistent and no orphan nodes remain."
             ),
             user_prompt=f"Current ArchitectureSpec:\n{spec_json}\n\nUser Query:\n{query}",

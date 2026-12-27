@@ -7,6 +7,10 @@ from app.config import Settings
 from app.validators.spec_validator import SpecValidationError, check_ollama_response
 
 
+class OllamaUnavailableError(RuntimeError):
+    """Raised when Ollama cannot be reached, times out, or returns an HTTP error."""
+
+
 class OllamaClient:
     """Thin async HTTP client for Ollama's /api/chat structured JSON endpoint."""
 
@@ -40,10 +44,29 @@ class OllamaClient:
             },
         }
 
-        async with httpx.AsyncClient(timeout=self.settings.ollama_timeout_seconds) as client:
-            resp = await client.post(f"{self.base_url}/api/chat", json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        try:
+            async with httpx.AsyncClient(timeout=self.settings.ollama_timeout_seconds) as client:
+                resp = await client.post(f"{self.base_url}/api/chat", json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+        except httpx.TimeoutException as exc:
+            raise OllamaUnavailableError(
+                f"Ollama request timed out after {self.settings.ollama_timeout_seconds}s "
+                f"(model={target_model}, url={self.base_url})."
+            ) from exc
+        except httpx.ConnectError as exc:
+            raise OllamaUnavailableError(
+                f"Could not connect to Ollama at {self.base_url}. Ensure Ollama is running."
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            raise OllamaUnavailableError(
+                f"Ollama returned HTTP {exc.response.status_code} for model '{target_model}': "
+                f"{exc.response.text[:200]}"
+            ) from exc
+        except httpx.RequestError as exc:
+            raise OllamaUnavailableError(
+                f"Ollama request failed ({self.base_url}): {exc}"
+            ) from exc
 
         raw_content = check_ollama_response(data)
         try:
