@@ -51,6 +51,7 @@ class SpecVersion(Base):
         UUID(as_uuid=True), ForeignKey("spec_versions.id", ondelete="SET NULL"), nullable=True
     )
     user_prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    requirements: Mapped[str] = mapped_column(Text, nullable=False, default="")
     scale_metrics: Mapped[dict] = mapped_column(JSONB, nullable=False)
     arch_spec: Mapped[dict] = mapped_column(JSONB, nullable=False)
     change_summary: Mapped[str] = mapped_column(Text, nullable=False, default="Initial architecture")

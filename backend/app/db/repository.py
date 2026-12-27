@@ -42,6 +42,7 @@ class ProjectRepository:
             version_num=1,
             parent_version_id=None,
             user_prompt=user_prompt,
+            requirements=user_prompt,
             scale_metrics=spec.scale_metrics.model_dump(),
             arch_spec=spec.model_dump(),
             change_summary=change_summary,
@@ -136,6 +137,7 @@ class ProjectRepository:
         user_prompt: str,
         spec: ArchitectureSpec,
         change_summary: str,
+        requirements: str | None = None,
     ) -> SpecVersion:
         max_res = await self.session.execute(
             select(func.coalesce(func.max(SpecVersion.version_num), 0)).where(
@@ -143,11 +145,21 @@ class ProjectRepository:
             )
         )
         next_num = int(max_res.scalar_one()) + 1
+        effective_requirements = (
+            requirements.strip()
+            if requirements and requirements.strip()
+            else (
+                (parent_version.requirements or parent_version.user_prompt)
+                if parent_version is not None
+                else user_prompt
+            )
+        )
         version = SpecVersion(
             project_id=project.id,
             version_num=next_num,
             parent_version_id=parent_version.id if parent_version is not None else None,
             user_prompt=user_prompt,
+            requirements=effective_requirements,
             scale_metrics=spec.scale_metrics.model_dump(),
             arch_spec=spec.model_dump(),
             change_summary=change_summary,

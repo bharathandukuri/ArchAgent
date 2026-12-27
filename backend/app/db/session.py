@@ -25,6 +25,12 @@ async def init_db(engine: AsyncEngine) -> None:
                 "ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'ready'"
             )
         )
+        await conn.execute(
+            text(
+                "ALTER TABLE spec_versions "
+                "ADD COLUMN IF NOT EXISTS requirements TEXT NOT NULL DEFAULT ''"
+            )
+        )
 
 
 async def get_db_session(request: Request) -> AsyncIterator[AsyncSession]:

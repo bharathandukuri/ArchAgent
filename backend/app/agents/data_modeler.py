@@ -25,8 +25,8 @@ class DataModelerAgent(BaseAgent[DataModelerInput, ERDSpec]):
     label = "Data Modeler"
     max_retries = 2
     role_prompt = (
-        "You are the Data Modeler agent. Design a concise, normalized PostgreSQL schema (ERD) with 4 to 7 tables "
-        "(3 to 6 essential columns each) supporting EVERY read and write operation "
+        "You are the Data Modeler agent. Design a clean, normalized PostgreSQL schema (ERD) with 4 to 10 tables "
+        "(3 to 8 essential columns each, scaled appropriately to the app's domain) supporting EVERY read and write operation "
         "(including MCQ questions/answers, test cases, submissions, etc. if required). "
         "Every table MUST have at least one primary_key=true column. "
         "Every child table referencing another table MUST include non-empty foreign_keys objects pointing to existing tables and columns, e.g. "

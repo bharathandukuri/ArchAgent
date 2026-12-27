@@ -803,6 +803,7 @@ async def regenerate_project(
         user_prompt=body.prompt,
         spec=gen_result.spec,
         change_summary="Regenerated from updated requirements",
+        requirements=body.prompt,
     )
     reloaded = await repo.get_project(project_id)
     assert reloaded is not None
@@ -864,6 +865,7 @@ async def regenerate_project_stream(
                     user_prompt=body.prompt,
                     spec=gen_result.spec,
                     change_summary="Regenerated from updated requirements",
+                    requirements=body.prompt,
                 )
                 loaded_project = await worker_repo.get_project(project_id)
                 assert loaded_project is not None
@@ -941,7 +943,7 @@ async def refine_project(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Base version not found")
 
     current_spec = ArchitectureSpec.model_validate(base_version.arch_spec)
-    original_req = project.versions[0].user_prompt or base_version.user_prompt
+    original_req = base_version.requirements or base_version.user_prompt
     pipeline = _get_pipeline(request)
     try:
         res = await pipeline.refine(
@@ -1000,7 +1002,7 @@ async def refine_project_stream(
 
     base_version_id = base_version.id
     current_spec = ArchitectureSpec.model_validate(base_version.arch_spec)
-    original_req = project.versions[0].user_prompt or base_version.user_prompt
+    original_req = base_version.requirements or base_version.user_prompt
     pipeline = _get_pipeline(request)
     session_factory = request.app.state.session_factory
     queue: asyncio.Queue[str | None] = asyncio.Queue()

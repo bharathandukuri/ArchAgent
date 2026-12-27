@@ -313,6 +313,7 @@ class RunManager:
                             user_prompt=user_prompt,
                             spec=gen.spec,
                             change_summary="Initial architecture",
+                            requirements=user_prompt,
                         )
                     else:
                         base_num = req.get("base_version_num")
@@ -327,6 +328,7 @@ class RunManager:
                             user_prompt=user_prompt,
                             spec=gen.spec,
                             change_summary="Regenerated architecture" if kind == "regenerate" else "Initial architecture",
+                            requirements=user_prompt,
                         )
                     reloaded = await repo.get_project(project_id)
                     assert reloaded is not None
@@ -358,7 +360,7 @@ class RunManager:
                     assert base_v is not None
                     base_spec = ArchitectureSpec.model_validate(base_v.arch_spec)
                     base_v_num = base_v.version_num
-                    original_req = proj.versions[0].user_prompt or base_v.user_prompt
+                    original_req = base_v.requirements or base_v.user_prompt
 
                 ref_res = await orchestrator.refine(
                     base_spec,

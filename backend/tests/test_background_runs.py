@@ -150,3 +150,149 @@ async def test_unfinished_runs_marked_interrupted_on_server_restart(test_setting
             assert detail["status"] == "interrupted"
             proj_data = (await client.get(f"/api/projects/{pid}")).json()
             assert proj_data["project"]["status"] == "interrupted"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_requirements_updated_on_regenerate_and_preserved_across_chat_edits(
+    test_settings, sample_spec
+):
+    import uuid as uuid_lib
+    from app.db.repository import ProjectRepository
+
+    app = create_app(test_settings)
+    seen_user_prompts: list[str] = []
+
+    scope_v2 = {
+        "intent": "generate",
+        "title": "Food Delivery Platform",
+        "summary": "On-demand food delivery marketplace",
+        "user_scale": {"concurrent_users": 300},
+        "workload_needs": [],
+        "constraints": [],
+    }
+    ops_payload = {
+        "actors": sample_spec.actors,
+        "proposed_dau": 50_000,
+        "proposed_dau_reason": "Default",
+        "operations": [op.model_dump() for op in sample_spec.operations],
+    }
+
+    responses = [
+        # Regenerate v2 (7 agents + 1 review approve = 8)
+        _ndjson(scope_v2),
+        _ndjson(ops_payload),
+        _ndjson(sample_spec.hld.model_dump()),
+        _ndjson(sample_spec.erd.model_dump()),
+        _ndjson(sample_spec.lld.model_dump()),
+        _ndjson(sample_spec.api.model_dump()),
+        _ndjson({"tradeoffs": sample_spec.tradeoffs, "risks": sample_spec.risks}),
+        _ndjson({"approved": True, "findings": []}),
+        # Chat refine v2 -> v3 calling capacity_planner (2 LLM calls)
+        _ndjson(
+            {
+                "mode": "modify",
+                "answer": "Updating operations for courier tip tracking.",
+                "plan_steps": ["Update Capacity Planner operations"],
+                "affected_agents": ["capacity_planner"],
+                "mutations": None,
+            }
+        ),
+        _ndjson(ops_payload),
+        # Second chat refine v3 -> v4 also calling capacity_planner (2 LLM calls)
+        _ndjson(
+            {
+                "mode": "modify",
+                "answer": "Adding scheduled orders operation.",
+                "plan_steps": ["Update Capacity Planner operations"],
+                "affected_agents": ["capacity_planner"],
+                "mutations": None,
+            }
+        ),
+        _ndjson(ops_payload),
+    ]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode())
+        seen_user_prompts.append(body["messages"][1]["content"])
+        return responses[len(seen_user_prompts) - 1]
+
+    respx.post("http://localhost:11434/api/chat").mock(side_effect=handler)
+
+    v1_req = "OLD URL SHORTENER REQUIREMENTS"
+    v2_req = "NEW FOOD DELIVERY REQUIREMENTS FOR 300 CONCURRENT USERS"
+
+    async with app.router.lifespan_context(app):
+        async with app.state.session_factory() as s:
+            repo = ProjectRepository(s)
+            proj, v1 = await repo.create_project_with_version(
+                user_prompt=v1_req,
+                spec=sample_spec,
+            )
+            pid = proj.id
+            assert v1.requirements == v1_req
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            # Regenerate with new requirements -> creates v2 with requirements = v2_req
+            regen = await client.post(
+                f"/api/projects/{pid}/runs",
+                json={"kind": "regenerate", "prompt": v2_req},
+            )
+            assert regen.status_code == 202
+            regen_run_id = regen.json()["run"]["id"]
+            for _ in range(60):
+                d = (await client.get(f"/api/runs/{regen_run_id}")).json()
+                if d["status"] == "ready":
+                    break
+                await asyncio.sleep(0.05)
+            assert d["status"] == "ready"
+
+            # Chat refine #1 on v2 -> capacity_planner must get v2_req (NOT v1_req!)
+            r1 = await client.post(
+                f"/api/projects/{pid}/runs",
+                json={"kind": "refine", "prompt": "Add courier tip calculation", "propose": False},
+            )
+            assert r1.status_code == 202
+            r1_id = r1.json()["run"]["id"]
+            for _ in range(60):
+                d1 = (await client.get(f"/api/runs/{r1_id}")).json()
+                if d1["status"] == "ready":
+                    break
+                await asyncio.sleep(0.05)
+            assert d1["status"] == "ready"
+
+            # Chat refine #2 on v3 -> requirements must STILL be v2_req (copied forward through v3!)
+            r2 = await client.post(
+                f"/api/projects/{pid}/runs",
+                json={"kind": "refine", "prompt": "Add scheduled orders", "propose": False},
+            )
+            assert r2.status_code == 202
+            r2_id = r2.json()["run"]["id"]
+            for _ in range(60):
+                d2 = (await client.get(f"/api/runs/{r2_id}")).json()
+                if d2["status"] == "ready":
+                    break
+                await asyncio.sleep(0.05)
+            assert d2["status"] == "ready"
+
+        async with app.state.session_factory() as s:
+            repo = ProjectRepository(s)
+            loaded = await repo.get_project(uuid_lib.UUID(str(pid)))
+            assert loaded is not None
+            by_num = {v.version_num: v for v in loaded.versions}
+            assert by_num[1].requirements == v1_req
+            assert by_num[2].requirements == v2_req
+            assert by_num[3].requirements == v2_req
+            assert by_num[4].requirements == v2_req
+            assert by_num[3].user_prompt == "Add courier tip calculation"
+            assert by_num[4].user_prompt == "Add scheduled orders"
+
+        # Verify CapacityPlanner in both chat refines received v2_req, never v1_req
+        cap_prompt_1 = seen_user_prompts[9]
+        cap_prompt_2 = seen_user_prompts[11]
+        assert f"Requirements: {v2_req}" in cap_prompt_1
+        assert f"Requirements: {v2_req}" in cap_prompt_2
+        assert v1_req not in cap_prompt_1
+        assert v1_req not in cap_prompt_2
