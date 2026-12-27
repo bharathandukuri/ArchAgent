@@ -23,7 +23,11 @@ from app.agents.system_architect import (
 from app.config import Settings
 from app.llm.ollama_client import OllamaClient
 from app.schemas.mutations import MutationError, ScalePlanPayload, apply_mutations
-from app.schemas.sizing import build_initial_scale_metrics, recalculate_spec_assumptions
+from app.schemas.sizing import (
+    build_initial_scale_metrics,
+    extract_user_given_scale,
+    recalculate_spec_assumptions,
+)
 from app.schemas.spec import (
     APISpec,
     ArchitectureSpec,
@@ -487,9 +491,13 @@ class ArchOrchestrator:
         round_num: int | None = None,
     ) -> ArchitectureSpec:
         updated = spec.model_copy(deep=True)
+        queue: dict[str, list[str]] = {k: list(v) for k, v in feedback_by_agent.items()}
+        old_op_ids = {op.id for op in updated.operations}
+        old_node_ids = {n.id for n in updated.hld.nodes}
+        old_table_sig = {t.name: tuple(c.name for c in t.columns) for t in updated.erd.tables}
 
-        if "capacity_planner" in feedback_by_agent:
-            fb = "\n".join(feedback_by_agent["capacity_planner"])
+        if "capacity_planner" in queue:
+            fb = "\n".join(queue["capacity_planner"])
             new_ops = await self.capacity_planner.run(
                 self.client,
                 self.settings,
@@ -516,9 +524,17 @@ class ArchOrchestrator:
                     user_scale or UserGivenScale(),
                     new_ops,
                 )
+            new_op_ids = {op.id for op in updated.operations}
+            if new_op_ids != old_op_ids:
+                queue.setdefault("data_modeler", []).append(
+                    "Operations changed after Capacity Planner rerun; ensure tables cover all write operations."
+                )
+                queue.setdefault("api_designer", []).append(
+                    "Operations changed after Capacity Planner rerun; map every operation ID to valid endpoints."
+                )
 
-        if "system_architect" in feedback_by_agent:
-            fb = "\n".join(feedback_by_agent["system_architect"])
+        if "system_architect" in queue:
+            fb = "\n".join(queue["system_architect"])
             updated.hld = await self.system_architect.run(
                 self.client,
                 self.settings,
@@ -537,11 +553,27 @@ class ArchOrchestrator:
                 on_event=on_event,
                 round_num=round_num,
             )
+            new_node_ids = {n.id for n in updated.hld.nodes}
+            nodes_changed = new_node_ids != old_node_ids
+            has_dangling_lld = any(
+                step.from_id not in new_node_ids or step.to_id not in new_node_ids
+                for flow in updated.lld.sequence_flows
+                for step in flow.steps
+            )
+            has_dangling_api = any(ep.service_id not in new_node_ids for ep in updated.api.endpoints)
+            if nodes_changed or has_dangling_lld:
+                queue.setdefault("flow_designer", []).append(
+                    f"HLD nodes updated ({sorted(new_node_ids)}); update sequence flows to reference valid node IDs."
+                )
+            if nodes_changed or has_dangling_api:
+                queue.setdefault("api_designer", []).append(
+                    f"HLD nodes updated ({sorted(new_node_ids)}); update endpoint service_id values to valid node IDs."
+                )
 
         node_ids = [n.id for n in updated.hld.nodes]
 
-        if "data_modeler" in feedback_by_agent:
-            fb = "\n".join(feedback_by_agent["data_modeler"])
+        if "data_modeler" in queue:
+            fb = "\n".join(queue["data_modeler"])
             updated.erd = await self.data_modeler.run(
                 self.client,
                 self.settings,
@@ -559,9 +591,25 @@ class ArchOrchestrator:
                 on_event=on_event,
                 round_num=round_num,
             )
+            new_table_names = {t.name for t in updated.erd.tables}
+            new_table_cols = {t.name: {c.name for c in t.columns} for t in updated.erd.tables}
+            table_names_changed = new_table_names != set(old_table_sig.keys())
+            cols_removed = any(
+                not set(old_cols).issubset(new_table_cols.get(tbl, set()))
+                for tbl, old_cols in old_table_sig.items()
+            )
+            has_dangling_tables = any(
+                tbl not in new_table_names
+                for ep in updated.api.endpoints
+                for tbl in ep.tables_touched
+            )
+            if table_names_changed or cols_removed or has_dangling_tables:
+                queue.setdefault("api_designer", []).append(
+                    f"ERD tables updated ({sorted(new_table_names)}); update endpoint tables_touched and operation mappings."
+                )
 
-        if "flow_designer" in feedback_by_agent:
-            fb = "\n".join(feedback_by_agent["flow_designer"])
+        if "flow_designer" in queue:
+            fb = "\n".join(queue["flow_designer"])
             updated.lld = await self.flow_designer.run(
                 self.client,
                 self.settings,
@@ -579,8 +627,8 @@ class ArchOrchestrator:
                 round_num=round_num,
             )
 
-        if "api_designer" in feedback_by_agent:
-            fb = "\n".join(feedback_by_agent["api_designer"])
+        if "api_designer" in queue:
+            fb = "\n".join(queue["api_designer"])
             updated.api = await self.api_designer.run(
                 self.client,
                 self.settings,
@@ -605,6 +653,7 @@ class ArchOrchestrator:
         current_spec: ArchitectureSpec,
         query: str,
         *,
+        original_requirements: str | None = None,
         model: str | None = None,
         agent_models: dict[str, str] | None = None,
         on_event: EventCallback | None = None,
@@ -647,6 +696,11 @@ class ArchOrchestrator:
             if plan_out.affected_agents and (
                 plan_out.mutations is None or not plan_out.mutations.operations
             ):
+                preserved_scale = extract_user_given_scale(current_spec.scale_metrics)
+                base_requirements = (
+                    original_requirements
+                    or f"{updated.title}: {updated.summary}"
+                )
                 fb = {
                     ag: [
                         f"Requested change: {query}",
@@ -656,10 +710,11 @@ class ArchOrchestrator:
                 }
                 updated = await self._dispatch_agent_updates(
                     spec=updated,
-                    user_prompt=query,
+                    user_prompt=base_requirements,
                     summary=updated.summary,
                     constraints=[],
                     feedback_by_agent=fb,
+                    user_scale=preserved_scale,
                     model=model,
                     agent_models=agent_models,
                     on_event=on_event,

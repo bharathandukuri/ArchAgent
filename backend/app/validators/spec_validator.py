@@ -33,6 +33,21 @@ _LOW_CARDINALITY_COL_RE = re.compile(
 
 _PLACEHOLDER_VALUES = {"...", "..", ".", "n/a", "na", "tbd", "todo", "none", "placeholder", "-"}
 
+_CODE_OP_RE = re.compile(
+    r"(?:^|[^a-z])(?:source_?code|submit_?code|code_?submission|code_?solution|code_?round)(?:$|[^a-z])",
+    re.IGNORECASE,
+)
+_SMALL_PAYLOAD_OP_RE = re.compile(
+    r"(?:^|[^a-z])(?:login|sign_?in|authenticate|auth_?token|mcq)(?:$|[^a-z])",
+    re.IGNORECASE,
+)
+_ADMIN_ACTOR_RE = re.compile(
+    r"(?:^|[^a-z])(?:admin|administrator|superadmin|moderator|system_?admin)(?:$|[^a-z])",
+    re.IGNORECASE,
+)
+_MCQ_TOKEN_RE = re.compile(r"(?:^|[^a-z])mcq(?:$|[^a-z])", re.IGNORECASE)
+_TEST_CASE_TOKEN_RE = re.compile(r"(?:^|[^a-z])test_?cases?(?:$|[^a-z])", re.IGNORECASE)
+
 _PAYLOAD_MAX_KB: dict[str, float] = {
     "auth": 32.0,
     "mcq": 32.0,
@@ -85,9 +100,9 @@ def validate_operations(
         dtype = op.data_type
         lower_text = f"{op.id} {op.name} {op.description}".lower()
         if dtype == "metadata":
-            if any(k in lower_text for k in ("code", "submission", "solution")):
+            if _CODE_OP_RE.search(lower_text):
                 dtype = "code"
-            elif any(k in lower_text for k in ("login", "auth", "mcq", "quiz", "answer", "checkin")):
+            elif _SMALL_PAYLOAD_OP_RE.search(lower_text):
                 dtype = "mcq"
 
         max_kb = _PAYLOAD_MAX_KB.get(dtype, 256.0)
@@ -106,13 +121,13 @@ def validate_operations(
             if actor not in shares:
                 raise SpecValidationError(f"Missing actor_shares entry for actor '{actor}'")
         if len(shares) > 1:
-            staff_names = [a for a in shares if any(k in a.lower() for k in ("admin", "interviewer", "instructor", "staff", "moderator"))]
-            primary_names = [a for a in shares if a not in staff_names]
+            admin_names = [a for a in shares if _ADMIN_ACTOR_RE.search(a)]
+            primary_names = [a for a in shares if a not in admin_names]
             if primary_names:
-                for staff in staff_names:
-                    if shares[staff] > 0.5:
+                for admin_actor in admin_names:
+                    if shares[admin_actor] > 0.5:
                         raise SpecValidationError(
-                            f"Staff/admin actor '{staff}' share ({shares[staff]}) is unrealistically high when end-users exist"
+                            f"Admin actor '{admin_actor}' share ({shares[admin_actor]}) is unrealistically high when end-users exist"
                         )
 
 
@@ -216,8 +231,8 @@ def _write_op_backing_error(
     combined_tokens = " ".join(_table_tokens(t) for t in tables)
     op_text = f"{op.id} {op.name} {op.data_type}".lower()
 
-    if "mcq" in op_text or "question" in op_text:
-        mcq_keys = ("mcq", "question", "option", "choice", "answer")
+    if op.data_type == "mcq" or _MCQ_TOKEN_RE.search(op_text):
+        mcq_keys = ("mcq", "question", "option", "choice", "answer", "quiz")
         if not any(k in combined_tokens for k in mcq_keys):
             hint = ""
             if available_tables:
@@ -226,7 +241,7 @@ def _write_op_backing_error(
                     hint = f" (include one of: {', '.join(matching)})"
             return f"Write operation '{op.id}' has no backing MCQ/question/answer table or columns{hint}"
 
-    if "test_case" in op_text or "testcase" in op_text:
+    if _TEST_CASE_TOKEN_RE.search(op_text):
         tc_keys = ("test_case", "testcase", "test", "expected", "input")
         if not any(k in combined_tokens for k in tc_keys):
             hint = ""

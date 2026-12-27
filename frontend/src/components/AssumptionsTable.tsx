@@ -155,7 +155,7 @@ export function AssumptionsTable({
                       <td className="px-3 py-2">
                         <Input
                           type="number"
-                          step="0.1"
+                          step="any"
                           min={0.01}
                           aria-label={`Calls per day for ${op.id}`}
                           value={op.calls_per_user_per_day}
@@ -173,7 +173,7 @@ export function AssumptionsTable({
                       <td className="px-3 py-2">
                         <Input
                           type="number"
-                          step="0.1"
+                          step="any"
                           min={0.1}
                           aria-label={`Payload KB for ${op.id}`}
                           value={op.payload_kb}

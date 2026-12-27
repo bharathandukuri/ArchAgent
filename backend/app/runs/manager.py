@@ -358,10 +358,12 @@ class RunManager:
                     assert base_v is not None
                     base_spec = ArchitectureSpec.model_validate(base_v.arch_spec)
                     base_v_num = base_v.version_num
+                    original_req = proj.versions[0].user_prompt or base_v.user_prompt
 
                 ref_res = await orchestrator.refine(
                     base_spec,
                     user_prompt,
+                    original_requirements=original_req,
                     model=model,
                     agent_models=agent_models,
                     on_event=on_event,

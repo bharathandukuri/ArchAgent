@@ -202,3 +202,155 @@ async def test_change_agent_plans_and_calls_only_affected_agents(sample_spec):
     assert res.affected_agents == ["data_modeler"]
     assert any(c.name == "tags" for c in res.spec.erd.tables[0].columns)
     assert any(e["type"] == "plan" and e["affected_agents"] == ["data_modeler"] for e in events)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_refine_preserves_given_scale_and_original_requirements(sample_spec):
+    settings = Settings(ollama_base_url="http://localhost:11434", ollama_model="qwen3:4b")
+    orchestrator = ArchOrchestrator(OllamaClient(settings), settings)
+
+    spec_with_given = sample_spec.model_copy(deep=True)
+    spec_with_given.scale_metrics.concurrent_users = 500
+    spec_with_given.scale_metrics.dau = 40_000
+    spec_with_given.scale_metrics.provenance = {
+        "dau": "given",
+        "concurrent_users": "given",
+        "p99_latency_ms": "assumed",
+        "retention_years": "assumed",
+        "availability_sla": "assumed",
+    }
+
+    updated_ops = {
+        "actors": spec_with_given.actors,
+        "actor_shares": {"User": 1.0, "Visitor": 1.0},
+        "proposed_dau": 10_000,
+        "proposed_dau_reason": "Proposed fallback should NOT override given 40k",
+        "proposed_retention_years": 5,
+        "proposed_p99_latency_ms": 80,
+        "proposed_availability_sla": "99.9%",
+        "operations": [op.model_dump() for op in spec_with_given.operations],
+    }
+
+    seen_bodies: list[dict] = []
+    responses = [
+        _ndjson_resp(
+            {
+                "mode": "modify",
+                "answer": "Updating operations for audit tracking.",
+                "plan_steps": ["Update Capacity Planner operations"],
+                "affected_agents": ["capacity_planner"],
+                "mutations": None,
+            }
+        ),
+        _ndjson_resp(updated_ops),
+    ]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode())
+        seen_bodies.append(body)
+        return responses[len(seen_bodies) - 1]
+
+    respx.post("http://localhost:11434/api/chat").mock(side_effect=handler)
+
+    original_req = "Build a high-throughput URL shortener for 40,000 DAU and 500 concurrent users"
+    res = await orchestrator.refine(
+        spec_with_given,
+        "Track click analytics per short link",
+        original_requirements=original_req,
+    )
+
+    assert res.mutated is True
+    assert res.spec.scale_metrics.concurrent_users == 500
+    assert res.spec.scale_metrics.dau == 40_000
+    assert res.spec.scale_metrics.provenance["concurrent_users"] == "given"
+    assert res.spec.scale_metrics.provenance["dau"] == "given"
+
+    # ChangeAgent sends compact digest rather than verbose raw spec dump
+    change_user_msg = seen_bodies[0]["messages"][1]["content"]
+    assert "Current ArchitectureSpec Digest:" in change_user_msg
+    # CapacityPlanner receives original requirements rather than only chat message
+    cap_user_msg = seen_bodies[1]["messages"][1]["content"]
+    assert f"Requirements: {original_req}" in cap_user_msg
+    assert "Requested change: Track click analytics per short link" in cap_user_msg
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_reviewer_node_rename_cascades_to_flow_and_api_designers(sample_spec):
+    settings = Settings(ollama_base_url="http://localhost:11434", ollama_model="qwen3:4b")
+    orchestrator = ArchOrchestrator(OllamaClient(settings), settings, max_review_rounds=2)
+
+    scope_payload = {
+        "intent": "generate",
+        "title": sample_spec.title,
+        "summary": sample_spec.summary,
+        "user_scale": {"dau": 100_000},
+    }
+    ops_payload = {
+        "actors": sample_spec.actors,
+        "actor_shares": {"User": 0.9, "Visitor": 1.0},
+        "proposed_dau": 50_000,
+        "proposed_dau_reason": "Default",
+        "operations": [op.model_dump() for op in sample_spec.operations],
+    }
+
+    renamed_hld = sample_spec.hld.model_dump()
+    for node in renamed_hld["nodes"]:
+        if node["id"] == "shortener_svc":
+            node["id"] = "core_api"
+            node["label"] = "Core API Service"
+    for edge in renamed_hld["edges"]:
+        if edge["source"] == "shortener_svc":
+            edge["source"] = "core_api"
+        if edge["target"] == "shortener_svc":
+            edge["target"] = "core_api"
+
+    updated_lld = sample_spec.lld.model_dump()
+    for flow in updated_lld["sequence_flows"]:
+        for step in flow["steps"]:
+            if step["from_id"] == "shortener_svc":
+                step["from_id"] = "core_api"
+            if step["to_id"] == "shortener_svc":
+                step["to_id"] = "core_api"
+
+    updated_api = sample_spec.api.model_dump()
+    for ep in updated_api["endpoints"]:
+        if ep["service_id"] == "shortener_svc":
+            ep["service_id"] = "core_api"
+
+    responses = [
+        _ndjson_resp(scope_payload),
+        _ndjson_resp(ops_payload),
+        _ndjson_resp(sample_spec.hld.model_dump()),
+        _ndjson_resp(sample_spec.erd.model_dump()),
+        _ndjson_resp(sample_spec.lld.model_dump()),
+        _ndjson_resp(sample_spec.api.model_dump()),
+        _ndjson_resp({"tradeoffs": sample_spec.tradeoffs, "risks": sample_spec.risks}),
+        # Round 1 reviewer ONLY flags system_architect to rename service -> core_api
+        _ndjson_resp(
+            {
+                "approved": False,
+                "findings": [
+                    {
+                        "responsible_agent": "system_architect",
+                        "issue": "Rename generic 'service' node ID to 'core_api'",
+                        "severity": "medium",
+                    }
+                ],
+            }
+        ),
+        _ndjson_resp(renamed_hld),
+        # Orchestrator automatically cascades to flow_designer and api_designer!
+        _ndjson_resp(updated_lld),
+        _ndjson_resp(updated_api),
+        # Round 2 review approves clean spec
+        _ndjson_resp({"approved": True, "findings": []}),
+    ]
+
+    route = respx.post("http://localhost:11434/api/chat").mock(side_effect=responses)
+    res = await orchestrator.generate("Design a URL shortener for 100k DAU")
+    assert res.unresolved_findings == []
+    assert route.call_count == 12
+    assert any(n.id == "core_api" for n in res.spec.hld.nodes)
+    assert all(ep.service_id == "core_api" for ep in res.spec.api.endpoints)

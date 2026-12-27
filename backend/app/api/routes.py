@@ -936,9 +936,15 @@ async def refine_project(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Base version not found")
 
     current_spec = ArchitectureSpec.model_validate(base_version.arch_spec)
+    original_req = project.versions[0].user_prompt or base_version.user_prompt
     pipeline = _get_pipeline(request)
     try:
-        res = await pipeline.refine(current_spec, body.query, model=body.model)
+        res = await pipeline.refine(
+            current_spec,
+            body.query,
+            original_requirements=original_req,
+            model=body.model,
+        )
     except OllamaUnavailableError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except PipelineError as exc:
@@ -989,6 +995,7 @@ async def refine_project_stream(
 
     base_version_id = base_version.id
     current_spec = ArchitectureSpec.model_validate(base_version.arch_spec)
+    original_req = project.versions[0].user_prompt or base_version.user_prompt
     pipeline = _get_pipeline(request)
     session_factory = request.app.state.session_factory
     queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -1001,6 +1008,7 @@ async def refine_project_stream(
             res = await pipeline.refine(
                 current_spec,
                 body.query,
+                original_requirements=original_req,
                 model=body.model,
                 on_event=on_event,
             )

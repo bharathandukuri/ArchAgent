@@ -200,6 +200,36 @@ def build_initial_scale_metrics(
     )
 
 
+def extract_user_given_scale(scale: ScaleMetrics) -> UserGivenScale:
+    """Reconstruct UserGivenScale from provenance entries marked 'given'."""
+    prov = scale.provenance or {}
+    return UserGivenScale(
+        dau=scale.dau if prov.get("dau") == "given" else None,
+        concurrent_users=(
+            scale.concurrent_users
+            if prov.get("concurrent_users") == "given" and scale.concurrent_users is not None
+            else None
+        ),
+        avg_rps=scale.avg_rps if prov.get("avg_rps") == "given" else None,
+        peak_rps=scale.peak_rps if prov.get("peak_rps") == "given" else None,
+        read_write_ratio=(
+            scale.read_write_ratio if prov.get("read_write_ratio") == "given" else None
+        ),
+        avg_payload_kb=(
+            scale.avg_payload_kb if prov.get("avg_payload_kb") == "given" else None
+        ),
+        retention_years=(
+            scale.retention_years if prov.get("retention_years") == "given" else None
+        ),
+        p99_latency_ms=(
+            scale.p99_latency_ms if prov.get("p99_latency_ms") == "given" else None
+        ),
+        availability_sla=(
+            scale.availability_sla if prov.get("availability_sla") == "given" else None
+        ),
+    )
+
+
 def recalculate_spec_assumptions(
     spec: ArchitectureSpec,
     *,
