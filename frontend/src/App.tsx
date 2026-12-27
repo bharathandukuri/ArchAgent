@@ -1,45 +1,50 @@
-import * as React from "react"
-import { BrowserRouter, Route, Routes } from "react-router-dom"
+import { createBrowserRouter, Outlet, RouterProvider, type RouteObject } from "react-router-dom"
 
 import { AppHeader } from "@/components/AppHeader"
+import { ToastProvider } from "@/components/ToastProvider"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { useHealth } from "@/hooks/useHealth"
+import { useTheme } from "@/hooks/useTheme"
 import { NewProjectPage } from "@/pages/NewProjectPage"
 import { ProjectOptionPage } from "@/pages/ProjectOptionPage"
 import { ProjectOverviewPage } from "@/pages/ProjectOverviewPage"
 import { ProjectsPage } from "@/pages/ProjectsPage"
 
-export function AppRoutes() {
-  const [dark, setDark] = React.useState(false)
+function AppLayout() {
+  const { isDark, toggleTheme } = useTheme()
   const { health } = useHealth()
-
-  React.useEffect(() => {
-    document.documentElement.classList.toggle("dark", dark)
-  }, [dark])
 
   return (
     <TooltipProvider>
-      <div className="min-h-screen bg-background text-foreground">
-        <AppHeader health={health} dark={dark} onToggleTheme={() => setDark((d) => !d)} />
-        <main className="mx-auto max-w-[1440px] p-4 sm:p-6">
-          <Routes>
-            <Route path="/" element={<ProjectsPage />} />
-            <Route path="/new" element={<NewProjectPage />} />
-            <Route path="/projects/:id" element={<ProjectOverviewPage />} />
-            <Route path="/projects/:id/:option" element={<ProjectOptionPage />} />
-          </Routes>
-        </main>
-      </div>
+      <ToastProvider>
+        <div className="min-h-screen overflow-x-hidden bg-background text-foreground">
+          <AppHeader health={health} dark={isDark} onToggleTheme={toggleTheme} />
+          <main className="mx-auto max-w-[1440px] p-4 sm:p-6">
+            <Outlet />
+          </main>
+        </div>
+      </ToastProvider>
     </TooltipProvider>
   )
 }
 
+export const routeConfig: RouteObject[] = [
+  {
+    path: "/",
+    element: <AppLayout />,
+    children: [
+      { index: true, element: <ProjectsPage /> },
+      { path: "new", element: <NewProjectPage /> },
+      { path: "projects/:id", element: <ProjectOverviewPage /> },
+      { path: "projects/:id/:option", element: <ProjectOptionPage /> },
+    ],
+  },
+]
+
+const browserRouter = createBrowserRouter(routeConfig)
+
 export function App() {
-  return (
-    <BrowserRouter>
-      <AppRoutes />
-    </BrowserRouter>
-  )
+  return <RouterProvider router={browserRouter} />
 }
 
 export default App

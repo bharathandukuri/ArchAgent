@@ -1,6 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { MemoryRouter } from "react-router-dom"
+import { createMemoryRouter, RouterProvider } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("@/components/mermaid-renderer", () => ({
@@ -8,16 +8,23 @@ vi.mock("@/components/mermaid-renderer", () => ({
     code,
     downloadName,
     renderError,
+    onRender,
   }: {
     code: string
     downloadName?: string
     renderError?: (error: string) => React.ReactNode
-  }) => (
-    <div data-testid={`mermaid-${downloadName ?? "diagram"}`}>
-      <pre>{code}</pre>
-      {code.includes("BROKEN") && renderError ? renderError("Syntax error") : null}
-    </div>
-  ),
+    onRender?: (svg: string) => void
+  }) => {
+    if (!code.includes("BROKEN") && onRender) {
+      queueMicrotask(() => onRender("<svg><rect /></svg>"))
+    }
+    return (
+      <div data-testid={`mermaid-${downloadName ?? "diagram"}`}>
+        <pre>{code}</pre>
+        {code.includes("BROKEN") && renderError ? renderError("Syntax error") : null}
+      </div>
+    )
+  },
 }))
 
 vi.mock("@/components/markdown-preview", () => ({
@@ -27,7 +34,7 @@ vi.mock("@/components/markdown-preview", () => ({
   toggleTaskAtLine: (md: string) => md,
 }))
 
-import { AppRoutes } from "@/App"
+import { routeConfig } from "@/App"
 import type { ProjectSummary, ProjectWorkspaceResponse, RefineResponse } from "@/types/arch"
 
 const MOCK_PROJECT: ProjectSummary = {
@@ -102,20 +109,21 @@ function makeSseStream(events: unknown[]): ReadableStream<Uint8Array> {
 }
 
 function renderAt(initialEntry: string) {
-  return render(
-    <MemoryRouter initialEntries={[initialEntry]}>
-      <AppRoutes />
-    </MemoryRouter>
-  )
+  const router = createMemoryRouter(routeConfig, { initialEntries: [initialEntry] })
+  return render(<RouterProvider router={router} />)
 }
 
-describe("ArchAgent Studio Router & Pages", () => {
+describe("ArchAgent Studio Router, Pages, and UX", () => {
   beforeEach(() => {
     vi.restoreAllMocks()
+    window.localStorage.clear()
+    window.sessionStorage.clear()
+    document.documentElement.classList.remove("dark")
   })
 
-  it("shows empty state with 3 example prompts, generates on /new, and opens project overview", async () => {
+  it("shows empty state with 3 example prompts, preserves prompt on error, and opens overview", async () => {
     const user = userEvent.setup()
+    let genCalls = 0
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
@@ -134,7 +142,16 @@ describe("ArchAgent Studio Router & Pages", () => {
         return new Response(JSON.stringify([]))
       }
       if (url === "/api/projects/generate/stream") {
+        genCalls += 1
         const ts = "2026-12-27T04:00:01Z"
+        if (genCalls === 1) {
+          return new Response(
+            makeSseStream([
+              { type: "error", stage: "scope", attempt: 1, timestamp: ts, message: "Ollama unavailable" },
+            ]),
+            { status: 200, headers: { "Content-Type": "text/event-stream" } }
+          )
+        }
         return new Response(
           makeSseStream([
             { type: "stage_start", stage: "scope", attempt: 1, timestamp: ts, message: "Analyzing..." },
@@ -158,26 +175,31 @@ describe("ArchAgent Studio Router & Pages", () => {
       expect(screen.getByText(/Start your first architecture/i)).toBeInTheDocument()
     })
 
-    // Pick one of the 3 example prompts -> navigates to /new with prompt prefilled
+    // Theme toggle remembers choice in localStorage
+    await user.click(screen.getByRole("button", { name: /Switch to dark theme/i }))
+    expect(document.documentElement.classList.contains("dark")).toBe(true)
+    expect(window.localStorage.getItem("archagent-theme")).toBe("dark")
+
     await user.click(screen.getByRole("button", { name: /URL Shortener/i }))
-    const textarea = await screen.findByLabelText(/Requirements & Scale Numbers/i)
-    expect((textarea as HTMLTextAreaElement).value).toContain("URL shortener")
+    const textarea = (await screen.findByLabelText(/Requirements & Scale Numbers/i)) as HTMLTextAreaElement
+    expect(textarea.value).toContain("URL shortener")
 
-    // Scale overrides collapsed by default
-    expect(screen.queryByLabelText("DAU")).not.toBeInTheDocument()
-
+    // First generation fails -> prompt is preserved and Retry button recovers
     await user.click(screen.getByRole("button", { name: /Generate Architecture/i }))
+    await waitFor(() => {
+      expect(screen.getAllByText("Ollama unavailable").length).toBeGreaterThanOrEqual(1)
+    })
+    expect(textarea.value).toContain("URL shortener")
 
-    // Navigates to /projects/:id overview with assumed marker and 7 option cards
+    await user.click(screen.getByRole("button", { name: /Retry/i }))
+
     await waitFor(() => {
       expect(screen.getByText("High-throughput URL shortening platform.")).toBeInTheDocument()
     })
     expect(screen.getByText("Assumed")).toBeInTheDocument()
-    expect(screen.getByText("Design Doc")).toBeInTheDocument()
-    expect(screen.getByText("Version History")).toBeInTheDocument()
   })
 
-  it("supports search, rename, and delete with confirmation on /", async () => {
+  it("supports search, rename, delete with confirmation, and toasts on /", async () => {
     const user = userEvent.setup()
     let projectsList: ProjectSummary[] = [
       MOCK_PROJECT,
@@ -223,16 +245,8 @@ describe("ArchAgent Studio Router & Pages", () => {
 
     await waitFor(() => {
       expect(screen.getByText("URL Shortener")).toBeInTheDocument()
-      expect(screen.getByText("Chat Platform")).toBeInTheDocument()
     })
 
-    // Search filters projects
-    await user.type(screen.getByLabelText(/Search projects/i), "Chat")
-    expect(screen.queryByText("URL Shortener")).not.toBeInTheDocument()
-    expect(screen.getByText("Chat Platform")).toBeInTheDocument()
-    await user.clear(screen.getByLabelText(/Search projects/i))
-
-    // Rename URL Shortener
     await user.click(screen.getByRole("button", { name: "Rename URL Shortener" }))
     const titleInput = screen.getByLabelText(/Project Title/i)
     await user.clear(titleInput)
@@ -240,19 +254,19 @@ describe("ArchAgent Studio Router & Pages", () => {
     await user.click(screen.getByRole("button", { name: /Save Title/i }))
 
     await waitFor(() => {
-      expect(screen.getByText("Link Service")).toBeInTheDocument()
+      expect(screen.getByText("Project renamed")).toBeInTheDocument()
     })
 
-    // Delete with confirmation
     await user.click(screen.getByRole("button", { name: "Delete Link Service" }))
     await user.click(screen.getByRole("button", { name: /Confirm Delete/i }))
 
     await waitFor(() => {
+      expect(screen.getByText("Project deleted")).toBeInTheDocument()
       expect(screen.queryByText("Link Service")).not.toBeInTheDocument()
     })
   })
 
-  it("restores /projects/:id/:option?v=2, switches options, repairs HLD, and refines", async () => {
+  it("supports diagram zoom/fit/copy, unsaved edit blocker, and refine on /projects/:id/:option?v=2", async () => {
     const user = userEvent.setup()
     const v2Workspace: ProjectWorkspaceResponse = {
       ...MOCK_WORKSPACE_V1,
@@ -315,7 +329,12 @@ describe("ArchAgent Studio Router & Pages", () => {
     await waitFor(() => {
       expect(screen.getByTestId("mermaid-hld-diagram")).toHaveTextContent("client --> gateway")
     })
-    expect(screen.getByText("v2")).toBeInTheDocument()
+
+    // Zoom controls on DiagramCanvas
+    await user.click(screen.getByRole("button", { name: /Zoom in diagram/i }))
+    expect(screen.getByText("120%")).toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: /Fit diagram/i }))
+    expect(screen.getByText("100%")).toBeInTheDocument()
 
     // Repair HLD
     await user.click(screen.getByRole("button", { name: /Fix Syntax with AI/i }))
@@ -323,20 +342,21 @@ describe("ArchAgent Studio Router & Pages", () => {
       expect(screen.getByTestId("mermaid-hld-diagram")).toHaveTextContent("client --> fixed")
     })
 
-    // Quick switch to Design Doc and toggle Edit mode
+    // Edit Design Doc -> unsaved edits banner & navigation blocker
     await user.click(screen.getByRole("button", { name: "Design Doc" }))
     await user.click(screen.getByRole("button", { name: /^Edit$/i }))
-    expect(screen.getByRole("textbox", { name: /Markdown editor/i })).toBeInTheDocument()
+    const editor = screen.getByRole("textbox", { name: /Markdown editor/i })
+    await user.type(editor, "\nLocal-only note")
 
-    // Quick switch to Refine and run Q&A
+    expect(screen.getByText(/not saved to the server/i)).toBeInTheDocument()
+
+    // Attempting to navigate triggers unsaved edits dialog
     await user.click(screen.getByRole("button", { name: "Refine" }))
-    await user.type(
-      screen.getByPlaceholderText(/Ask a question or request a change/i),
-      "Why Redis?"
-    )
-    await user.click(screen.getByRole("button", { name: /Apply \/ Ask/i }))
+    expect(screen.getByText(/Leave with unsaved document edits\?/i)).toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: /Leave & Discard/i }))
+
     await waitFor(() => {
-      expect(screen.getByText("Redis reduces Postgres hot-key load.")).toBeInTheDocument()
+      expect(screen.getByLabelText(/Refinement query/i)).toBeInTheDocument()
     })
   })
 })

@@ -6,6 +6,7 @@ import {
   DeleteProjectDialog,
   RenameProjectDialog,
 } from "@/components/ProjectActionDialogs"
+import { useToast } from "@/components/ToastProvider"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -16,6 +17,7 @@ import type { ProjectSummary } from "@/types/arch"
 
 export function ProjectsPage() {
   const navigate = useNavigate()
+  const { showToast } = useToast()
   const [projects, setProjects] = React.useState<ProjectSummary[]>([])
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState<string | null>(null)
@@ -59,6 +61,7 @@ export function ProjectsPage() {
       const updated = await renameProject(renaming.id, nextTitle)
       setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
       setRenaming(null)
+      showToast("Project renamed")
     } catch (err) {
       setError(err instanceof Error ? err.message : "Rename failed")
     } finally {
@@ -73,6 +76,7 @@ export function ProjectsPage() {
       await deleteProject(deleting.id)
       setProjects((prev) => prev.filter((p) => p.id !== deleting.id))
       setDeleting(null)
+      showToast("Project deleted")
     } catch (err) {
       setError(err instanceof Error ? err.message : "Delete failed")
     } finally {

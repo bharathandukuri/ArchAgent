@@ -3,6 +3,7 @@ import { AlertCircle, ChevronDown, ChevronRight, SlidersHorizontal, Sparkles } f
 import { Link, useLocation, useNavigate } from "react-router-dom"
 
 import { StreamLogPanel } from "@/components/StreamLogPanel"
+import { useToast } from "@/components/ToastProvider"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -14,15 +15,39 @@ import { generateProjectStream } from "@/lib/api"
 import { DEFAULT_SCALE, EXAMPLE_PROMPTS } from "@/lib/presets"
 import type { ScaleMetrics } from "@/types/arch"
 
+const DRAFT_PROMPT_KEY = "archagent-draft-prompt"
+
 export function NewProjectPage() {
   const navigate = useNavigate()
   const location = useLocation()
-  const initialPrompt =
+  const { showToast } = useToast()
+  const statePrompt =
     typeof (location.state as { prompt?: unknown } | null)?.prompt === "string"
       ? (location.state as { prompt: string }).prompt
       : ""
 
-  const [prompt, setPrompt] = React.useState(initialPrompt)
+  const [prompt, setPrompt] = React.useState(() => {
+    if (statePrompt) return statePrompt
+    try {
+      return window.sessionStorage.getItem(DRAFT_PROMPT_KEY) ?? ""
+    } catch {
+      return ""
+    }
+  })
+
+  React.useEffect(() => {
+    if (statePrompt) {
+      setPrompt(statePrompt)
+    }
+  }, [statePrompt])
+
+  React.useEffect(() => {
+    try {
+      window.sessionStorage.setItem(DRAFT_PROMPT_KEY, prompt)
+    } catch {
+      // ignore
+    }
+  }, [prompt])
   const [showScale, setShowScale] = React.useState(false)
   const [useScaleOverrides, setUseScaleOverrides] = React.useState(false)
   const [scaleForm, setScaleForm] = React.useState<ScaleMetrics>(DEFAULT_SCALE)
@@ -55,6 +80,11 @@ export function NewProjectPage() {
         (evt) => applyEvent(evt),
         controller.signal
       )
+      try {
+        window.sessionStorage.removeItem(DRAFT_PROMPT_KEY)
+      } catch {
+        // ignore
+      }
       navigate(`/projects/${ws.project.id}`)
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
@@ -314,6 +344,7 @@ export function NewProjectPage() {
         isStreaming={generating}
         onCancel={handleCancel}
         onClear={clearLogs}
+        onCopy={() => showToast("Copied stream logs")}
       />
     </div>
   )

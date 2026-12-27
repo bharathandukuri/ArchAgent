@@ -15,13 +15,18 @@ export function AppHeader({ health, dark, onToggleTheme }: AppHeaderProps) {
   return (
     <header className="sticky top-0 z-20 border-b bg-background/95 backdrop-blur">
       <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-4 py-3">
-        <Link to="/" className="flex items-center gap-2.5 focus-visible:outline-2 focus-visible:outline-ring rounded-md">
-          <div className="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
+        <Link
+          to="/"
+          className="flex min-w-0 items-center gap-2.5 rounded-md focus-visible:outline-2 focus-visible:outline-ring"
+        >
+          <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
             <Layers className="size-4" />
           </div>
-          <div>
-            <span className="block text-sm font-semibold tracking-tight">ArchAgent Studio</span>
-            <span className="block text-xs text-muted-foreground">
+          <div className="min-w-0">
+            <span className="block truncate text-sm font-semibold tracking-tight">
+              ArchAgent Studio
+            </span>
+            <span className="hidden text-xs text-muted-foreground sm:block">
               Local LLM Software Architecture Generator
             </span>
           </div>
@@ -39,7 +44,12 @@ export function AppHeader({ health, dark, onToggleTheme }: AppHeaderProps) {
                 {health.ollama_model} ({health.ollama})
               </Badge>
             </>
-          ) : null}
+          ) : (
+            <div className="flex items-center gap-2" aria-hidden="true">
+              <div className="h-5 w-24 animate-pulse rounded-full bg-muted" />
+              <div className="h-5 w-28 animate-pulse rounded-full bg-muted" />
+            </div>
+          )}
 
           <Link to="/new">
             <Button type="button" size="sm" variant="default">
@@ -52,7 +62,7 @@ export function AppHeader({ health, dark, onToggleTheme }: AppHeaderProps) {
             type="button"
             variant="outline"
             size="icon-sm"
-            aria-label="Toggle theme"
+            aria-label={dark ? "Switch to light theme" : "Switch to dark theme"}
             onClick={onToggleTheme}
           >
             {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}

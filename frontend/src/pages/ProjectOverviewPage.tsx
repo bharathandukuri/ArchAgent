@@ -7,6 +7,7 @@ import {
   RenameProjectDialog,
 } from "@/components/ProjectActionDialogs"
 import { ScaleSummaryGrid } from "@/components/ScaleSummaryGrid"
+import { useToast } from "@/components/ToastProvider"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -25,6 +26,7 @@ export function ProjectOverviewPage() {
   const { id } = useParams<{ id: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
+  const { showToast } = useToast()
 
   const versionParam = searchParams.get("v")
   const { workspace, setWorkspace, loading, error, reload } = useProjectWorkspace(id, versionParam)
@@ -47,6 +49,7 @@ export function ProjectOverviewPage() {
       const updated = await renameProject(workspace.project.id, nextTitle)
       setWorkspace((prev) => (prev ? { ...prev, project: updated } : prev))
       setRenameOpen(false)
+      showToast("Project renamed")
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Rename failed")
     } finally {
@@ -60,6 +63,7 @@ export function ProjectOverviewPage() {
     setActionError(null)
     try {
       await deleteProject(workspace.project.id)
+      showToast("Project deleted")
       navigate("/")
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Delete failed")

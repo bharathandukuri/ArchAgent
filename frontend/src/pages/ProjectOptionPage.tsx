@@ -1,7 +1,8 @@
 import * as React from "react"
-import { Copy, Download, Send, Wrench } from "lucide-react"
-import { Link, useParams, useSearchParams } from "react-router-dom"
+import { AlertTriangle, Copy, Download, Send, Wrench } from "lucide-react"
+import { Link, useBlocker, useParams, useSearchParams } from "react-router-dom"
 
+import { DiagramCanvas } from "@/components/DiagramCanvas"
 import { MarkdownPreview, toggleTaskAtLine } from "@/components/markdown-preview"
 import {
   LinkDialog,
@@ -9,11 +10,19 @@ import {
   MarkdownToolbar,
   useTextareaMarkdownAdapter,
 } from "@/components/markdown-toolbar"
-import { MermaidRenderer } from "@/components/mermaid-renderer"
 import { StreamLogPanel } from "@/components/StreamLogPanel"
+import { useToast } from "@/components/ToastProvider"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
 import {
   Select,
   SelectContent,
@@ -31,6 +40,7 @@ export function ProjectOptionPage() {
   const { id, option } = useParams<{ id: string; option: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
   const versionParam = searchParams.get("v")
+  const { showToast } = useToast()
 
   const { workspace, setWorkspace, loading, error, reload } = useProjectWorkspace(id, versionParam)
   const activeOption = PROJECT_OPTIONS.find((o) => o.key === option)
@@ -71,6 +81,22 @@ export function ProjectOptionPage() {
     setSeqIndex(0)
   }, [workspace])
 
+  const hasUnsavedDocEdits = Boolean(
+    workspace && markdownDraft !== workspace.artifacts.markdown_doc
+  )
+
+  React.useEffect(() => {
+    if (!hasUnsavedDocEdits) return
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ""
+    }
+    window.addEventListener("beforeunload", onBeforeUnload)
+    return () => window.removeEventListener("beforeunload", onBeforeUnload)
+  }, [hasUnsavedDocEdits])
+
+  const blocker = useBlocker(hasUnsavedDocEdits)
+
   const handleVersionChange = (nextV: string | null) => {
     if (!nextV) return
     setSearchParams({ v: nextV })
@@ -88,6 +114,7 @@ export function ProjectOptionPage() {
       if (target === "hld") setHldCode(repaired)
       else if (target === "erd") setErdCode(repaired)
       else setSeqCodes((prev) => prev.map((c, idx) => (idx === seqIndex ? repaired : c)))
+      showToast("Diagram repaired")
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Mermaid repair failed")
     } finally {
@@ -137,6 +164,7 @@ export function ProjectOptionPage() {
       if (res.mutated) {
         setWorkspace(res)
         setSearchParams({ v: String(res.version.version_num) })
+        showToast(`Created version v${res.version.version_num}`)
       }
       setRefineQuery("")
     } catch (err) {
@@ -153,23 +181,36 @@ export function ProjectOptionPage() {
     }
   }
 
-  const copyText = async (text: string) => {
+  const copyText = async (text: string, label: string) => {
     try {
       await navigator.clipboard?.writeText(text)
+      showToast(`Copied ${label}`)
     } catch {
-      // ignore in restricted environments
+      showToast("Copy failed", "default")
     }
   }
 
   if (loading) {
-    return <div className="h-[460px] animate-pulse rounded-xl border bg-muted/30" />
+    return (
+      <div className="space-y-4">
+        <div className="h-6 w-72 animate-pulse rounded bg-muted/50" />
+        <div className="h-9 w-full animate-pulse rounded bg-muted/40" />
+        <div className="h-[460px] animate-pulse rounded-xl border bg-muted/30" />
+      </div>
+    )
   }
 
   if (error || !workspace) {
     return (
       <div className="rounded-xl border border-destructive/40 bg-destructive/10 p-6 text-sm text-destructive">
         <p>{error || "Project not found"}</p>
-        <Button type="button" size="xs" variant="outline" className="mt-3" onClick={() => void reload()}>
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          className="mt-3"
+          onClick={() => void reload()}
+        >
           Retry
         </Button>
       </div>
@@ -194,7 +235,10 @@ export function ProjectOptionPage() {
     <div className="space-y-4">
       {/* Breadcrumbs + Version Switcher */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <nav aria-label="Breadcrumb" className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <nav
+          aria-label="Breadcrumb"
+          className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
+        >
           <Link to="/" className="hover:text-foreground hover:underline">
             Projects
           </Link>
@@ -229,10 +273,7 @@ export function ProjectOptionPage() {
       {/* Quick Option Switcher */}
       <div className="flex flex-wrap gap-1.5 border-b pb-3">
         {PROJECT_OPTIONS.map((opt) => (
-          <Link
-            key={opt.key}
-            to={`/projects/${workspace.project.id}/${opt.key}?v=${vNum}`}
-          >
+          <Link key={opt.key} to={`/projects/${workspace.project.id}/${opt.key}?v=${vNum}`}>
             <Button
               type="button"
               size="xs"
@@ -243,6 +284,28 @@ export function ProjectOptionPage() {
           </Link>
         ))}
       </div>
+
+      {hasUnsavedDocEdits ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="size-4 shrink-0" />
+            <span>
+              You have unsaved document edits. Local edits are <strong>not saved to the server</strong>—download <code>.md</code> before leaving.
+            </span>
+          </span>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() => setMarkdownDraft(workspace.artifacts.markdown_doc)}
+          >
+            Discard Edits
+          </Button>
+        </div>
+      ) : null}
 
       {actionError ? (
         <div className="rounded-lg border border-destructive/50 bg-destructive/10 p-3 text-xs text-destructive">
@@ -271,13 +334,23 @@ export function ProjectOptionPage() {
                 type="button"
                 size="xs"
                 variant="outline"
-                onClick={() =>
+                onClick={() => void copyText(markdownDraft, "Design Doc Markdown")}
+              >
+                <Copy className="size-3" />
+                Copy
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => {
                   downloadTextFile(
                     `${workspace.project.slug}-v${vNum}.md`,
                     markdownDraft,
                     "text/markdown"
                   )
-                }
+                  showToast("Downloaded Markdown document")
+                }}
               >
                 <Download className="size-3" />
                 Download .md
@@ -333,7 +406,7 @@ export function ProjectOptionPage() {
             <CardTitle className="text-base">High-Level Design (HLD)</CardTitle>
           </CardHeader>
           <CardContent className="p-4">
-            <MermaidRenderer
+            <DiagramCanvas
               code={hldCode}
               downloadName="hld-diagram"
               renderError={renderMermaidErrorSlot("hld", hldCode)}
@@ -362,12 +435,14 @@ export function ProjectOptionPage() {
           </CardHeader>
           <CardContent className="p-4">
             {seqCodes[seqIndex] ? (
-              <MermaidRenderer
+              <DiagramCanvas
                 code={seqCodes[seqIndex]}
                 downloadName={`sequence-${seqIndex + 1}`}
                 renderError={renderMermaidErrorSlot("seq", seqCodes[seqIndex])}
               />
-            ) : null}
+            ) : (
+              <p className="text-sm text-muted-foreground">No sequence flows available.</p>
+            )}
           </CardContent>
         </Card>
       ) : null}
@@ -379,7 +454,7 @@ export function ProjectOptionPage() {
               <CardTitle className="text-base">Entity-Relationship Diagram (ERD)</CardTitle>
             </CardHeader>
             <CardContent className="p-4">
-              <MermaidRenderer
+              <DiagramCanvas
                 code={erdCode}
                 downloadName="erd-diagram"
                 renderError={renderMermaidErrorSlot("erd", erdCode)}
@@ -388,14 +463,14 @@ export function ProjectOptionPage() {
           </Card>
 
           <Card>
-            <CardHeader className="flex flex-row items-center justify-between border-b pb-3">
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 border-b pb-3">
               <CardTitle className="text-base">PostgreSQL DDL</CardTitle>
               <div className="flex gap-2">
                 <Button
                   type="button"
                   size="xs"
                   variant="outline"
-                  onClick={() => void copyText(workspace.artifacts.sql_ddl)}
+                  onClick={() => void copyText(workspace.artifacts.sql_ddl, "SQL DDL")}
                 >
                   <Copy className="size-3" />
                   Copy SQL
@@ -404,13 +479,14 @@ export function ProjectOptionPage() {
                   type="button"
                   size="xs"
                   variant="outline"
-                  onClick={() =>
+                  onClick={() => {
                     downloadTextFile(
                       `${workspace.project.slug}-v${vNum}.sql`,
                       workspace.artifacts.sql_ddl,
                       "text/sql"
                     )
-                  }
+                    showToast("Downloaded SQL DDL")
+                  }}
                 >
                   <Download className="size-3" />
                   Download .sql
@@ -430,14 +506,14 @@ export function ProjectOptionPage() {
 
       {optionKey === "api-spec" ? (
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between border-b pb-3">
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 border-b pb-3">
             <CardTitle className="text-base">OpenAPI 3.1 Specification</CardTitle>
             <div className="flex gap-2">
               <Button
                 type="button"
                 size="xs"
                 variant="outline"
-                onClick={() => void copyText(workspace.artifacts.openapi_yaml)}
+                onClick={() => void copyText(workspace.artifacts.openapi_yaml, "OpenAPI YAML")}
               >
                 <Copy className="size-3" />
                 Copy YAML
@@ -446,13 +522,14 @@ export function ProjectOptionPage() {
                 type="button"
                 size="xs"
                 variant="outline"
-                onClick={() =>
+                onClick={() => {
                   downloadTextFile(
                     `${workspace.project.slug}-openapi-v${vNum}.yaml`,
                     workspace.artifacts.openapi_yaml,
                     "application/yaml"
                   )
-                }
+                  showToast("Downloaded OpenAPI YAML")
+                }}
               >
                 <Download className="size-3" />
                 Download YAML
@@ -478,6 +555,7 @@ export function ProjectOptionPage() {
             <CardContent className="space-y-4 p-4">
               <form onSubmit={(e) => void handleRefine(e)} className="space-y-3">
                 <Textarea
+                  aria-label="Refinement query"
                   value={refineQuery}
                   onChange={(e) => setRefineQuery(e.target.value)}
                   rows={4}
@@ -508,6 +586,7 @@ export function ProjectOptionPage() {
             isStreaming={refining}
             onCancel={() => abortRef.current?.abort()}
             onClear={clearLogs}
+            onCopy={() => showToast("Copied stream logs")}
           />
         </div>
       ) : null}
@@ -556,6 +635,39 @@ export function ProjectOptionPage() {
           </CardContent>
         </Card>
       ) : null}
+
+      <Dialog
+        open={blocker.state === "blocked"}
+        onOpenChange={(open) => {
+          if (!open && blocker.state === "blocked") blocker.reset()
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Leave with unsaved document edits?</DialogTitle>
+            <DialogDescription>
+              Your edits to the Design Doc are only in your browser and are{" "}
+              <strong>not saved to the server</strong>. Leaving now will discard them.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => blocker.state === "blocked" && blocker.reset()}
+            >
+              Stay on Page
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              onClick={() => blocker.state === "blocked" && blocker.proceed()}
+            >
+              Leave &amp; Discard
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }
