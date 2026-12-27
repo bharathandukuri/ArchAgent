@@ -17,7 +17,8 @@ import {
 } from "@/components/ui/message-scroller"
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { Textarea } from "@/components/ui/textarea"
-import type { ProjectStatus, StageLog } from "@/types/arch"
+import { useRunStreamSnapshot, type RunStreamStore } from "@/hooks/useRunStreamStore"
+import type { ProjectStatus } from "@/types/arch"
 
 export interface ChatTurn {
   id: string
@@ -27,18 +28,16 @@ export interface ChatTurn {
 }
 
 export interface WorkspaceSidePanelProps {
+  streamStore: RunStreamStore
   query: string
   onQueryChange: (val: string) => void
   busy: boolean
   chatHistory: ChatTurn[]
   error: string | null
-  stages: StageLog[]
   runStatus?: ProjectStatus | null
   progress?: number
   currentAgent?: string | null
   failedAgent?: string | null
-  planSteps?: string[]
-  affectedAgents?: string[]
   onSubmitRefine: (queryText: string) => Promise<void>
   onPlanScale: (opts: { multiplier?: number; targetDau?: number }) => Promise<void>
   onRegenerate: (promptText: string) => Promise<void>
@@ -57,18 +56,16 @@ const CHAT_SUGGESTIONS = [
 ]
 
 export function WorkspaceSidePanel({
+  streamStore,
   query,
   onQueryChange,
   busy,
   chatHistory,
   error,
-  stages,
   runStatus,
   progress,
   currentAgent,
   failedAgent,
-  planSteps = [],
-  affectedAgents = [],
   onSubmitRefine,
   onPlanScale,
   onRegenerate,
@@ -78,6 +75,13 @@ export function WorkspaceSidePanel({
   defaultPrompt,
   hasVersion,
 }: WorkspaceSidePanelProps) {
+  const snap = useRunStreamSnapshot(streamStore)
+  const effectiveBusy = busy || snap.isRunning
+  const effectiveProgress = snap.progress > 0 ? snap.progress : progress
+  const effectiveAgent = snap.currentAgent ?? currentAgent
+  const effectiveFailed = snap.failedAgent ?? failedAgent
+  const effectiveStatus = snap.status ?? runStatus
+  const effectiveError = error ?? snap.errorMessage
   const [customDau, setCustomDau] = React.useState("")
   const [mobileOpen, setMobileOpen] = React.useState(false)
   const [regenMode, setRegenMode] = React.useState(false)
@@ -267,15 +271,15 @@ export function WorkspaceSidePanel({
       </Card>
 
       <AgentTracePanel
-        stages={stages}
-        isRunning={busy}
-        runStatus={runStatus}
-        progress={progress}
-        currentAgent={currentAgent}
-        failedAgent={failedAgent}
-        errorMessage={error}
-        planSteps={planSteps}
-        affectedAgents={affectedAgents}
+        stages={snap.stages}
+        isRunning={effectiveBusy}
+        runStatus={effectiveStatus}
+        progress={effectiveProgress}
+        currentAgent={effectiveAgent}
+        failedAgent={effectiveFailed}
+        errorMessage={effectiveError}
+        planSteps={snap.planSteps}
+        affectedAgents={snap.affectedAgents}
         onCancel={onCancelRun}
         onRetry={onRetryRun}
         onClear={onClearLogs}
@@ -310,7 +314,7 @@ export function WorkspaceSidePanel({
             onClick={() => setMobileOpen(true)}
           >
             <MessageSquareIcon className="size-4" />
-            {busy ? `Live (${progress ?? 0}%)` : "Chat & Trace"}
+            {effectiveBusy ? `Live (${effectiveProgress ?? 0}%)` : "Chat & Trace"}
           </Button>
         </div>
 

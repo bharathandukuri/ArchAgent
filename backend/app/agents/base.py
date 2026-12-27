@@ -139,10 +139,13 @@ class BaseAgent(Generic[TIn, TOut]):
                 )
 
             async def on_token(text: str, _attempt: int = attempt) -> None:
-                await emit("token", _attempt, text=text)
+                await emit("token", _attempt, text=text, ollama_ts=time.time())
 
             async def on_thinking(text: str, _attempt: int = attempt) -> None:
-                await emit("thinking", _attempt, text=text)
+                await emit("thinking", _attempt, text=text, ollama_ts=time.time())
+
+            async def on_heartbeat(phase: str, elapsed_ms: int, _attempt: int = attempt) -> None:
+                await emit("heartbeat", _attempt, phase=phase, elapsed_ms=elapsed_ms)
 
             try:
                 chat_res = await client.chat_json(
@@ -153,6 +156,7 @@ class BaseAgent(Generic[TIn, TOut]):
                     think=self.think,
                     on_token=on_token if on_event is not None else None,
                     on_thinking=on_thinking if on_event is not None else None,
+                    on_heartbeat=on_heartbeat if on_event is not None else None,
                 )
                 validated = self.validate_output(chat_res.data, payload)
                 duration_ms = int((time.monotonic() - started) * 1000)

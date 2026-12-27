@@ -317,7 +317,15 @@ export function AgentTracePanel({
               </TraceCollapsibleTrigger>
 
               <TraceCollapsibleContent className="space-y-2 text-xs">
-                {stage.message ? (
+                {stage.phase && (isStepRunning) ? (
+                  <div className="flex items-center gap-2 rounded border bg-muted/30 px-2 py-1.5 text-xs">
+                    <LoaderCircleIcon className="size-3 animate-spin text-primary" />
+                    <span>{stage.phase}</span>
+                    <span className="ml-auto font-mono text-[11px] text-muted-foreground">
+                      {formatDuration(stage, nowMs)}
+                    </span>
+                  </div>
+                ) : stage.message ? (
                   <p className="text-muted-foreground">{stage.message}</p>
                 ) : null}
 

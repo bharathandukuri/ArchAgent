@@ -272,6 +272,30 @@ class ProjectRepository:
         await self.session.refresh(evt)
         return evt
 
+    async def append_run_events_batch(
+        self,
+        run_id: uuid.UUID,
+        events: list[dict[str, Any]],
+    ) -> list[AgentEvent]:
+        if not events:
+            return []
+        rows = [
+            AgentEvent(
+                run_id=run_id,
+                event_type=str(ev.get("type") or "log"),
+                stage=str(ev.get("stage") or "system"),
+                agent=ev.get("agent"),
+                attempt=int(ev.get("attempt") or 1),
+                payload=ev,
+            )
+            for ev in events
+        ]
+        self.session.add_all(rows)
+        await self.session.commit()
+        for r in rows:
+            await self.session.refresh(r)
+        return rows
+
     async def mark_unfinished_runs_interrupted(self) -> int:
         now = datetime.now(timezone.utc)
         res = await self.session.execute(

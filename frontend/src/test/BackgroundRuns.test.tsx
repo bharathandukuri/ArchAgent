@@ -263,7 +263,7 @@ describe("Background Runs, Project Filters, Theme, and Assumptions", () => {
 
     renderAt(`/projects/${ACTIVE_PROJ.id}`)
 
-    expect(await screen.findByText(/The specialized multi-agent team is building your architecture in the background/i)).toBeInTheDocument()
+    expect(await screen.findByText(/Generating Architecture/i)).toBeInTheDocument()
     expect(await screen.findByText("Running Data Modeler")).toBeInTheDocument()
 
     const cancelButtons = await screen.findAllByRole("button", { name: /^Cancel$/i })
@@ -273,7 +273,7 @@ describe("Background Runs, Project Filters, Theme, and Assumptions", () => {
     })
   })
 
-  it("streams live shadcn Trace tokens and reasoning under React.StrictMode and auto-expands active stage", async () => {
+  it("streams live shadcn Trace tokens and reasoning under React.StrictMode and shows loading/heartbeat before first token", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
       if (url === "/api/health") {
@@ -299,12 +299,19 @@ describe("Background Runs, Project Filters, Theme, and Assumptions", () => {
         const body = new ReadableStream<Uint8Array>({
           start(controller) {
             for (const evt of [
-              { id: 1, type: "stage_start", stage: "erd", agent: "data_modeler", attempt: 1, timestamp: ts, message: "Modeling PostgreSQL tables..." },
-              { id: 2, type: "thinking", stage: "erd", agent: "data_modeler", attempt: 1, timestamp: ts, text: "Designing orders and users FKs" },
-              { id: 3, type: "token", stage: "erd", agent: "data_modeler", attempt: 1, timestamp: ts, text: '{"tables":["orders"]}' },
+              { id: 1, seq: 1, type: "stage_start", stage: "erd", agent: "data_modeler", attempt: 1, timestamp: ts, message: "Modeling PostgreSQL tables..." },
+              { type: "heartbeat", stage: "erd", agent: "data_modeler", attempt: 1, timestamp: ts, phase: "Loading model / reading prompt...", elapsed_ms: 2100 },
             ]) {
               controller.enqueue(encoder.encode(`data: ${JSON.stringify(evt)}\n\n`))
             }
+            setTimeout(() => {
+              for (const evt of [
+                { id: 2, seq: 2, type: "thinking", stage: "erd", agent: "data_modeler", attempt: 1, timestamp: ts, text: "Designing orders and users FKs" },
+                { id: 3, seq: 3, type: "token", stage: "erd", agent: "data_modeler", attempt: 1, timestamp: ts, text: '{"tables":["orders"]}' },
+              ]) {
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify(evt)}\n\n`))
+              }
+            }, 40)
           },
         })
         return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } })
@@ -320,8 +327,10 @@ describe("Background Runs, Project Filters, Theme, and Assumptions", () => {
       </React.StrictMode>
     )
 
-    // Even under StrictMode unmount/remount, stream connects and auto-opens active shadcn Trace step
-    expect(await screen.findByText("Designing orders and users FKs")).toBeVisible()
-    expect(await screen.findByText('{"tables":["orders"]}')).toBeVisible()
+    // Before first token arrives, main view displays Loading model / reading prompt
+    expect((await screen.findAllByText(/Loading model \/ reading prompt/i)).length).toBeGreaterThan(0)
+    // Even under StrictMode unmount/remount, stream delivers thinking and raw tokens into both Trace & Live View
+    expect((await screen.findAllByText("Designing orders and users FKs")).length).toBeGreaterThan(0)
+    expect((await screen.findAllByText('{"tables":["orders"]}')).length).toBeGreaterThan(0)
   })
 })

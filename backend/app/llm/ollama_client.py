@@ -1,3 +1,5 @@
+import asyncio
+from datetime import datetime, timezone
 import json
 import time
 from collections.abc import Awaitable, Callable
@@ -23,6 +25,7 @@ class OllamaChatResult:
 
 
 TokenCallback = Callable[[str], Awaitable[None]]
+HeartbeatCallback = Callable[[str, int], Awaitable[None]]
 
 
 class OllamaClient:
@@ -43,7 +46,9 @@ class OllamaClient:
         temperature: float = 0.2,
         on_token: TokenCallback | None = None,
         on_thinking: TokenCallback | None = None,
+        on_heartbeat: HeartbeatCallback | None = None,
         batch_interval_s: float = 0.1,
+        heartbeat_interval_s: float = 1.0,
     ) -> OllamaChatResult:
         target_model = model or self.settings.ollama_model
         payload: dict[str, Any] = {
@@ -91,38 +96,77 @@ class OllamaClient:
                             f"Ollama returned HTTP {resp.status_code} for model '{target_model}': {body_text}"
                         )
 
-                    async for raw_line in resp.aiter_lines():
-                        line = raw_line.strip()
-                        if not line:
-                            continue
-                        try:
-                            chunk = json.loads(line)
-                        except json.JSONDecodeError as exc:
-                            raise SpecValidationError(f"Ollama returned invalid stream chunk: {exc}") from exc
+                    stream_started = time.monotonic()
+                    last_activity = stream_started
+                    first_token_seen = False
+                    stop_hb = asyncio.Event()
 
-                        if not isinstance(chunk, dict):
-                            raise SpecValidationError("Ollama stream chunk must be an object")
+                    async def _heartbeat_loop() -> None:
+                        while not stop_hb.is_set():
+                            try:
+                                await asyncio.wait_for(stop_hb.wait(), timeout=heartbeat_interval_s)
+                                return
+                            except TimeoutError:
+                                now = time.monotonic()
+                                if on_heartbeat is not None and (now - last_activity) >= (
+                                    heartbeat_interval_s * 0.85
+                                ):
+                                    phase = (
+                                        "Waiting for next token..."
+                                        if first_token_seen
+                                        else "Loading model / reading prompt..."
+                                    )
+                                    await on_heartbeat(phase, int((now - stream_started) * 1000))
 
-                        msg = chunk.get("message") or {}
-                        think_delta = msg.get("thinking") or ""
-                        if think_delta:
-                            thinking_parts.append(think_delta)
-                            if on_thinking is not None:
-                                thinking_buf.append(think_delta)
-                                if time.monotonic() - last_flush >= batch_interval_s:
-                                    await flush_tokens()
+                    hb_task = (
+                        asyncio.create_task(_heartbeat_loop())
+                        if on_heartbeat is not None
+                        else None
+                    )
+                    try:
+                        async for raw_line in resp.aiter_lines():
+                            line = raw_line.strip()
+                            if not line:
+                                continue
+                            try:
+                                chunk = json.loads(line)
+                            except json.JSONDecodeError as exc:
+                                raise SpecValidationError(f"Ollama returned invalid stream chunk: {exc}") from exc
 
-                        delta = msg.get("content") or ""
-                        if delta:
-                            content_parts.append(delta)
-                            if on_token is not None:
-                                token_buf.append(delta)
-                                if time.monotonic() - last_flush >= batch_interval_s:
-                                    await flush_tokens()
+                            if not isinstance(chunk, dict):
+                                raise SpecValidationError("Ollama stream chunk must be an object")
 
-                        final_chunk = chunk
-                        if chunk.get("done") is True:
-                            break
+                            last_activity = time.monotonic()
+                            msg = chunk.get("message") or {}
+                            think_delta = msg.get("thinking") or ""
+                            if think_delta:
+                                first_token_seen = True
+                                thinking_parts.append(think_delta)
+                                if on_thinking is not None:
+                                    thinking_buf.append(think_delta)
+                                    if time.monotonic() - last_flush >= batch_interval_s:
+                                        await flush_tokens()
+
+                            delta = msg.get("content") or ""
+                            if delta:
+                                first_token_seen = True
+                                content_parts.append(delta)
+                                if on_token is not None:
+                                    token_buf.append(delta)
+                                    if time.monotonic() - last_flush >= batch_interval_s:
+                                        await flush_tokens()
+
+                            final_chunk = chunk
+                            if chunk.get("done") is True:
+                                break
+                    finally:
+                        stop_hb.set()
+                        if hb_task is not None:
+                            hb_task.cancel()
+                            try:
+                                await hb_task
+                            except asyncio.CancelledError:
+                                pass
 
             await flush_tokens()
         except httpx.TimeoutException as exc:

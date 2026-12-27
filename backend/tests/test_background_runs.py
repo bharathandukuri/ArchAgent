@@ -296,3 +296,101 @@ async def test_requirements_updated_on_regenerate_and_preserved_across_chat_edit
         assert f"Requirements: {v2_req}" in cap_prompt_2
         assert v1_req not in cap_prompt_1
         assert v1_req not in cap_prompt_2
+
+
+@pytest.mark.asyncio
+async def test_broadcast_before_db_persist_and_heartbeat_on_slow_ollama(test_settings):
+    import time
+    from unittest.mock import patch
+    from app.db.repository import ProjectRepository
+    from app.llm.ollama_client import OllamaClient
+
+    app = create_app(test_settings)
+    seen_events: list[tuple[str, float, dict]] = []
+
+    async with app.router.lifespan_context(app):
+        rm = app.state.run_manager
+        async with app.state.session_factory() as s:
+            proj, run = await ProjectRepository(s).create_queued_project_and_run(
+                user_prompt="Slow Ollama test"
+            )
+            run_id = run.id
+
+        # Simulate DB persistence taking 150ms per batch while subscribing live
+        orig_batch = ProjectRepository.append_run_events_batch
+        persist_done_times: list[float] = []
+
+        async def slow_batch(self, rid, events):
+            await asyncio.sleep(0.15)
+            rows = await orig_batch(self, rid, events)
+            persist_done_times.append(time.monotonic())
+            return rows
+
+        sub_q: asyncio.Queue = asyncio.Queue()
+        rm._subscribers.setdefault(run_id, set()).add(sub_q)
+
+        with patch.object(ProjectRepository, "append_run_events_batch", new=slow_batch):
+            t_emit = time.monotonic()
+            await rm._emit_event(
+                run_id,
+                {"type": "heartbeat", "stage": "scope", "agent": "requirements_analyst", "attempt": 1, "timestamp": "2026-12-27T00:00:00Z", "phase": "Loading model / reading prompt...", "elapsed_ms": 1100},
+            )
+            await rm._emit_event(
+                run_id,
+                {"type": "token", "stage": "scope", "agent": "requirements_analyst", "attempt": 1, "timestamp": "2026-12-27T00:00:01Z", "text": '{"a":1}'},
+            )
+            await rm._emit_event(
+                run_id,
+                {"type": "token", "stage": "scope", "agent": "requirements_analyst", "attempt": 1, "timestamp": "2026-12-27T00:00:02Z", "text": ',"b":2}'},
+            )
+            # Subscribers receive both events IMMEDIATELY (<50ms) BEFORE slow DB persist (150ms) completes!
+            hb_ev = await asyncio.wait_for(sub_q.get(), timeout=0.05)
+            tok1 = await asyncio.wait_for(sub_q.get(), timeout=0.05)
+            tok2 = await asyncio.wait_for(sub_q.get(), timeout=0.05)
+            t_rx = time.monotonic()
+            assert hb_ev["type"] == "heartbeat"
+            assert tok1["seq"] == 1
+            assert tok2["seq"] == 2
+            assert (t_rx - t_emit) < 0.12
+
+            await rm._flush_persistence(run_id)
+            assert len(persist_done_times) >= 1
+
+        # Verify Postgres persisted tokens in order WITHOUT bloating DB with heartbeats
+        async with app.state.session_factory() as s:
+            rows = await ProjectRepository(s).get_run_events(run_id)
+            assert [r.event_type for r in rows] == ["token", "token"]
+            assert [r.payload["seq"] for r in rows] == [1, 2]
+
+        # Test OllamaClient heartbeat callback triggers during slow stream chunks
+        hb_phases: list[tuple[str, int]] = []
+
+        class _SlowResp:
+            status_code = 200
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def aiter_lines(self):
+                await asyncio.sleep(0.18)
+                yield json.dumps({"message": {"content": '{"ok": true}'}, "done": False})
+                yield json.dumps({"message": {"content": ""}, "done": True, "done_reason": "stop", "prompt_eval_count": 10, "eval_count": 5})
+
+        class _SlowClient:
+            def __init__(self, **kw): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            def stream(self, *a, **kw): return _SlowResp()
+
+        with patch("app.llm.ollama_client.httpx.AsyncClient", new=_SlowClient):
+            res = await OllamaClient(test_settings).chat_json(
+                system_prompt="sys",
+                user_prompt="usr",
+                json_schema={"type": "object"},
+                on_heartbeat=lambda phase, ms: _append_hb(hb_phases, phase, ms),
+                heartbeat_interval_s=0.05,
+            )
+        assert res.data == {"ok": True}
+        assert any("Loading model / reading prompt" in p for p, _ in hb_phases)
+
+
+async def _append_hb(lst: list[tuple[str, int]], phase: str, ms: int) -> None:
+    lst.append((phase, ms))

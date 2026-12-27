@@ -51,6 +51,10 @@ class RunManager:
         self._active_task: asyncio.Task[None] | None = None
         self._cancelled_ids: set[uuid.UUID] = set()
         self._subscribers: dict[uuid.UUID, set[asyncio.Queue[dict[str, Any] | None]]] = {}
+        self._run_seqs: dict[uuid.UUID, int] = {}
+        self._live_buffers: dict[uuid.UUID, list[dict[str, Any]]] = {}
+        self._persist_queues: dict[uuid.UUID, asyncio.Queue[dict[str, Any] | None]] = {}
+        self._persist_tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
 
     async def start(self) -> None:
         async with self.session_factory() as session:
@@ -67,6 +71,13 @@ class RunManager:
                 await self._worker_task
             except asyncio.CancelledError:
                 pass
+        for t in list(self._persist_tasks.values()):
+            if not t.done():
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
 
     async def enqueue(self, run_id: uuid.UUID) -> None:
         self._cancelled_ids.discard(run_id)
@@ -92,18 +103,16 @@ class RunManager:
                 proj.status = "ready" if proj.versions else "cancelled"
             await session.commit()
 
-        evt = await self._persist_event(
-            run_id,
-            make_stream_event(
-                "error",
-                stage=run.current_agent or "system",
-                agent=run.current_agent,
-                attempt=1,
-                message="Run cancelled by user.",
-                cancelled=True,
-            ),
+        evt = make_stream_event(
+            "error",
+            stage=run.current_agent or "system",
+            agent=run.current_agent,
+            attempt=1,
+            message="Run cancelled by user.",
+            cancelled=True,
         )
-        await self._broadcast(run_id, evt)
+        await self._emit_event(run_id, evt)
+        await self._flush_persistence(run_id)
         await self._close_subscribers(run_id)
         return True
 
@@ -130,10 +139,10 @@ class RunManager:
     async def subscribe_and_replay(
         self, run_id: uuid.UUID, after_id: int = 0
     ) -> AsyncIterator[str]:
-        """Yield persisted events after `after_id`, then continue live if run is still active."""
+        """Yield persisted events after `after_id` plus any buffered in-flight events, then stream live."""
         sub_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         self._subscribers.setdefault(run_id, set()).add(sub_q)
-        last_sent_id = after_id
+        last_sent_seq = 0
         terminal = False
 
         try:
@@ -142,12 +151,26 @@ class RunManager:
                 run = await repo.get_run(run_id)
                 if run is None:
                     return
+                if after_id > 0:
+                    cursor_ev = await session.get(AgentEvent, after_id)
+                    if cursor_ev is not None and cursor_ev.run_id == run_id:
+                        last_sent_seq = int((cursor_ev.payload or {}).get("seq") or 0)
                 history = await repo.get_run_events(run_id, after_id=after_id)
                 for ev in history:
                     payload = self._serialize_db_event(ev)
-                    last_sent_id = max(last_sent_id, ev.id)
+                    ev_seq = int(payload.get("seq") or 0)
+                    if ev_seq > last_sent_seq:
+                        last_sent_seq = ev_seq
                     yield f"id: {ev.id}\ndata: {json.dumps(payload)}\n\n"
                 terminal = run.status in ("ready", "failed", "cancelled", "interrupted")
+
+            # Catch up any broadcast events currently awaiting async DB flush without gaps
+            for buffered in list(self._live_buffers.get(run_id, [])):
+                b_seq = int(buffered.get("seq") or 0)
+                if b_seq > last_sent_seq:
+                    last_sent_seq = b_seq
+                    ev_id = int(buffered.get("id") or 0)
+                    yield f"id: {ev_id}\ndata: {json.dumps(buffered)}\n\n"
 
             if terminal:
                 return
@@ -156,11 +179,13 @@ class RunManager:
                 item = await sub_q.get()
                 if item is None:
                     break
+                if item.get("type") != "heartbeat":
+                    ev_seq = int(item.get("seq") or 0)
+                    if ev_seq and ev_seq <= last_sent_seq:
+                        continue
+                    if ev_seq:
+                        last_sent_seq = ev_seq
                 ev_id = int(item.get("id") or 0)
-                if ev_id and ev_id <= last_sent_id:
-                    continue
-                if ev_id:
-                    last_sent_id = ev_id
                 yield f"id: {ev_id}\ndata: {json.dumps(item)}\n\n"
                 if item.get("type") in ("complete", "error"):
                     break
@@ -182,31 +207,97 @@ class RunManager:
         payload.setdefault("attempt", ev.attempt)
         return payload
 
-    async def _persist_event(self, run_id: uuid.UUID, event: dict[str, Any]) -> dict[str, Any]:
-        async with self.session_factory() as session:
-            repo = ProjectRepository(session)
-            saved = await repo.append_run_event(
-                run_id=run_id,
-                event_type=str(event.get("type") or "log"),
-                stage=str(event.get("stage") or "system"),
-                agent=event.get("agent"),
-                attempt=int(event.get("attempt") or 1),
-                payload=event,
-            )
-            run = await session.get(AgentRun, run_id)
-            if run is not None:
-                etype = event.get("type")
-                stage = str(event.get("stage") or "")
-                agent = event.get("agent")
-                if etype == "stage_start":
-                    run.current_agent = str(agent or stage or run.current_agent)
-                elif etype == "stage_done":
-                    run.progress = max(run.progress, _STAGE_PROGRESS.get(stage, run.progress))
-                await session.commit()
+    def _current_stage_hint(self, run_id: uuid.UUID) -> str:
+        for ev in reversed(self._live_buffers.get(run_id, [])):
+            ag = ev.get("agent") or ev.get("stage")
+            if ag:
+                return str(ag)
+        return "system"
 
-            out = dict(event)
-            out["id"] = saved.id
+    def _ensure_persist_queue(self, run_id: uuid.UUID) -> asyncio.Queue[dict[str, Any] | None]:
+        q = self._persist_queues.get(run_id)
+        if q is None:
+            q = asyncio.Queue()
+            self._persist_queues[run_id] = q
+            self._persist_tasks[run_id] = asyncio.create_task(
+                self._persist_worker(run_id, q),
+                name=f"archagent-persist-{run_id}",
+            )
+        return q
+
+    async def _persist_worker(
+        self, run_id: uuid.UUID, q: asyncio.Queue[dict[str, Any] | None]
+    ) -> None:
+        while True:
+            first = await q.get()
+            if first is None:
+                q.task_done()
+                break
+            batch = [first]
+            stop_after = False
+            while len(batch) < 25 and not q.empty():
+                nxt = q.get_nowait()
+                if nxt is None:
+                    stop_after = True
+                    break
+                batch.append(nxt)
+            try:
+                async with self.session_factory() as session:
+                    repo = ProjectRepository(session)
+                    saved_rows = await repo.append_run_events_batch(run_id, batch)
+                    for item, saved in zip(batch, saved_rows):
+                        item["id"] = saved.id
+                    run = await session.get(AgentRun, run_id)
+                    if run is not None:
+                        changed_run = False
+                        for ev in batch:
+                            etype = ev.get("type")
+                            stage = str(ev.get("stage") or "")
+                            agent = ev.get("agent")
+                            if etype == "stage_start":
+                                run.current_agent = str(agent or stage or run.current_agent)
+                                changed_run = True
+                            elif etype == "stage_done":
+                                run.progress = max(
+                                    run.progress, _STAGE_PROGRESS.get(stage, run.progress)
+                                )
+                                changed_run = True
+                        if changed_run:
+                            await session.commit()
+            finally:
+                for _ in batch:
+                    q.task_done()
+                if stop_after:
+                    q.task_done()
+                    break
+
+    async def _emit_event(self, run_id: uuid.UUID, event: dict[str, Any]) -> dict[str, Any]:
+        out = dict(event)
+        out["backend_ts"] = datetime.now(timezone.utc).isoformat()
+        if out.get("type") == "heartbeat":
+            await self._broadcast(run_id, out)
             return out
+
+        next_seq = self._run_seqs.get(run_id, 0) + 1
+        self._run_seqs[run_id] = next_seq
+        out["seq"] = next_seq
+        self._live_buffers.setdefault(run_id, []).append(out)
+
+        # Broadcast to live subscribers FIRST so DB commits never stall streaming tokens
+        await self._broadcast(run_id, out)
+        self._ensure_persist_queue(run_id).put_nowait(out)
+        return out
+
+    async def _flush_persistence(self, run_id: uuid.UUID) -> None:
+        q = self._persist_queues.pop(run_id, None)
+        task = self._persist_tasks.pop(run_id, None)
+        if q is not None:
+            await q.put(None)
+            await q.join()
+        if task is not None:
+            await task
+        self._live_buffers.pop(run_id, None)
+        self._run_seqs.pop(run_id, None)
 
     async def _broadcast(self, run_id: uuid.UUID, event: dict[str, Any]) -> None:
         for q in list(self._subscribers.get(run_id, set())):
@@ -253,13 +344,18 @@ class RunManager:
             user_prompt = run.user_prompt
             req = dict(run.request_payload or {})
             ckpt = dict(run.checkpoint_state or {})
+            async with self.session_factory() as seq_session:
+                existing_events = await ProjectRepository(seq_session).get_run_events(run_id)
+                self._run_seqs[run_id] = max(
+                    (int((e.payload or {}).get("seq") or idx + 1) for idx, e in enumerate(existing_events)),
+                    default=0,
+                )
 
         client = OllamaClient(self.settings)
         orchestrator = ArchOrchestrator(client=client, settings=self.settings)
 
         async def on_event(evt: dict[str, Any]) -> None:
-            saved_evt = await self._persist_event(run_id, evt)
-            await self._broadcast(run_id, saved_evt)
+            await self._emit_event(run_id, evt)
 
         async def on_checkpoint(new_ckpt: dict[str, Any]) -> None:
             async with self.session_factory() as ck_session:
@@ -483,6 +579,7 @@ class RunManager:
                     data=result_payload,
                 )
             )
+            await self._flush_persistence(run_id)
 
             async with self.session_factory() as f_session:
                 run_row = await f_session.get(AgentRun, run_id)
@@ -499,6 +596,18 @@ class RunManager:
             await self._close_subscribers(run_id)
 
         except asyncio.CancelledError:
+            await on_event(
+                make_stream_event(
+                    "error",
+                    stage=self._current_stage_hint(run_id),
+                    agent=self._current_stage_hint(run_id),
+                    attempt=1,
+                    message="Run cancelled by user.",
+                    cancelled=True,
+                )
+            )
+            await self._flush_persistence(run_id)
+
             async with self.session_factory() as c_session:
                 run_row = await c_session.get(AgentRun, run_id)
                 failed_ag = run_row.current_agent if run_row else None
@@ -513,21 +622,22 @@ class RunManager:
                     proj_row.status = "ready" if (loaded and loaded.versions) else "cancelled"
                 await c_session.commit()
 
+            await self._close_subscribers(run_id)
+            raise
+
+        except Exception as exc:
+            failed_ag = exc.failed_agent if isinstance(exc, OrchestratorError) else None
             await on_event(
                 make_stream_event(
                     "error",
                     stage=failed_ag or "system",
                     agent=failed_ag,
                     attempt=1,
-                    message="Run cancelled by user.",
-                    cancelled=True,
+                    message=str(exc),
                 )
             )
-            await self._close_subscribers(run_id)
-            raise
+            await self._flush_persistence(run_id)
 
-        except Exception as exc:
-            failed_ag = exc.failed_agent if isinstance(exc, OrchestratorError) else None
             async with self.session_factory() as e_session:
                 run_row = await e_session.get(AgentRun, run_id)
                 if run_row is not None:
@@ -542,13 +652,4 @@ class RunManager:
                     proj_row.status = "ready" if (loaded and loaded.versions) else "failed"
                 await e_session.commit()
 
-            await on_event(
-                make_stream_event(
-                    "error",
-                    stage=failed_ag or "system",
-                    agent=failed_ag,
-                    attempt=1,
-                    message=str(exc),
-                )
-            )
             await self._close_subscribers(run_id)

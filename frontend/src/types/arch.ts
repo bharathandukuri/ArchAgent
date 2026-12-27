@@ -314,6 +314,7 @@ export type StreamEventType =
   | "stage_start"
   | "token"
   | "thinking"
+  | "heartbeat"
   | "plan"
   | "validation_error"
   | "retry"
@@ -324,12 +325,17 @@ export type StreamEventType =
 
 export interface StreamEvent<TData = unknown> {
   id?: number
+  seq?: number
   type: StreamEventType
   stage: string
   agent?: string | null
   attempt: number
   timestamp: string
+  backend_ts?: string
+  ollama_ts?: number
   message?: string
+  phase?: string
+  elapsed_ms?: number
   text?: string
   error?: string
   model?: string
@@ -358,7 +364,10 @@ export interface StageLog {
   model?: string
   resumed?: boolean
   status: "running" | "retrying" | "done" | "error"
+  phase?: string
   startedAtMs: number
+  firstTokenAtMs?: number
+  lastHeartbeatMs?: number
   endedAtMs?: number
   durationMs?: number
   promptTokens?: number

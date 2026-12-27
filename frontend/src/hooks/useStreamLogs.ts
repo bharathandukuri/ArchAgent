@@ -64,6 +64,7 @@ export function reduceStreamEvent(prev: StageLog[], evt: StreamEvent): StageLog[
       model: evt.model,
       resumed: evt.resumed,
       status: "running",
+      phase: evt.resumed ? undefined : "Loading model / reading prompt...",
       startedAtMs: nowMs,
       message: evt.message,
       attempts: [{ attempt: evt.attempt || 1, rawOutput: "", status: "running" }],
@@ -78,11 +79,20 @@ export function reduceStreamEvent(prev: StageLog[], evt: StreamEvent): StageLog[
   return prev.map((stageLog, i) => {
     if (i !== existingIdx) return stageLog
 
+    if (evt.type === "heartbeat") {
+      return {
+        ...stageLog,
+        phase: evt.phase || stageLog.phase || "Loading model / reading prompt...",
+        lastHeartbeatMs: nowMs,
+      }
+    }
+
     if (evt.type === "retry") {
       const hasAttempt = stageLog.attempts.some((a) => a.attempt === evt.attempt)
       return {
         ...stageLog,
         status: "retrying",
+        phase: "Loading model / reading prompt...",
         message: evt.message,
         attempts: hasAttempt
           ? stageLog.attempts
@@ -106,7 +116,12 @@ export function reduceStreamEvent(prev: StageLog[], evt: StreamEvent): StageLog[
               ? { attempt: evt.attempt, rawOutput: "", thinkingOutput: text, status: "running" as const }
               : { attempt: evt.attempt, rawOutput: text, status: "running" as const },
           ]
-      return { ...stageLog, attempts }
+      return {
+        ...stageLog,
+        phase: undefined,
+        firstTokenAtMs: stageLog.firstTokenAtMs ?? nowMs,
+        attempts,
+      }
     }
 
     if (evt.type === "validation_error") {
@@ -125,6 +140,7 @@ export function reduceStreamEvent(prev: StageLog[], evt: StreamEvent): StageLog[
       return {
         ...stageLog,
         status: "done",
+        phase: undefined,
         resumed: evt.resumed ?? stageLog.resumed,
         endedAtMs: nowMs,
         durationMs: evt.duration_ms,

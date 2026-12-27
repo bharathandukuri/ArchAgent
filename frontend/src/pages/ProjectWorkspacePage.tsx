@@ -45,6 +45,7 @@ import {
 } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
 import { ConfirmationCard } from "@/components/ai/ConfirmationCard"
+import { LiveRunMainView } from "@/components/ai/LiveRunMainView"
 import {
   DirectEditDialogs,
   type DirectEditTarget,
@@ -56,7 +57,7 @@ import {
   type ChatTurn,
 } from "@/components/workspace/WorkspaceSidePanel"
 import { useProjectWorkspace } from "@/hooks/useProjectWorkspace"
-import { useStreamLogs } from "@/hooks/useStreamLogs"
+import { createRunStreamStore } from "@/hooks/useRunStreamStore"
 import {
   acceptProposal,
   cancelBackgroundRun,
@@ -161,31 +162,10 @@ export function ProjectWorkspacePage() {
   const [liveRun, setLiveRun] = React.useState<AgentRunSummary | null>(null)
   const [replayTrigger, setReplayTrigger] = React.useState(0)
 
-  const {
-    stages,
-    setStages,
-    planSteps,
-    affectedAgents,
-    reviewFindings,
-    applyEvent,
-    clear: clearLogs,
-  } = useStreamLogs()
-  const STAGE_PROGRESS_MAP: Record<string, number> = React.useMemo(
-    () => ({
-      scope: 15,
-      operations: 30,
-      hld: 45,
-      erd: 60,
-      lld: 72,
-      api: 84,
-      narrative: 92,
-      review: 96,
-      compiling: 100,
-      refine: 90,
-      scale_plan: 90,
-    }),
-    []
-  )
+  const streamStore = React.useMemo(() => createRunStreamStore(), [])
+  React.useEffect(() => () => streamStore.dispose(), [streamStore])
+  const clearLogs = React.useCallback(() => streamStore.clear(), [streamStore])
+
   const abortRef = React.useRef<AbortController | null>(null)
   const attachedRunIdRef = React.useRef<string | null>(null)
   const lastEventRef = React.useRef<{ runId: string; replay: number; lastId: number }>({
@@ -233,7 +213,16 @@ export function ProjectWorkspacePage() {
         lastEventRef.current.runId !== run.id || lastEventRef.current.replay !== replayTrigger
       if (isNewCursor) {
         lastEventRef.current = { runId: run.id, replay: replayTrigger, lastId: 0 }
-        clearLogs()
+        streamStore.clear()
+        streamStore.setMeta({
+          runId: run.id,
+          status: run.status,
+          isRunning,
+          progress: run.progress,
+          currentAgent: run.current_agent,
+          failedAgent: run.failed_agent,
+          errorMessage: run.error_message,
+        })
       }
       if (isRunning) {
         setAiBusy(true)
@@ -245,21 +234,7 @@ export function ProjectWorkspacePage() {
               if (typeof evt.id === "number" && evt.id > lastEventRef.current.lastId) {
                 lastEventRef.current.lastId = evt.id
               }
-              applyEvent(evt)
-              if (evt.type === "stage_start" || evt.type === "retry") {
-                setLiveRun((prev) =>
-                  prev
-                    ? { ...prev, status: "generating", current_agent: evt.agent ?? evt.stage }
-                    : prev
-                )
-              } else if (evt.type === "stage_done") {
-                const nextPct = STAGE_PROGRESS_MAP[evt.stage]
-                if (nextPct !== undefined) {
-                  setLiveRun((prev) =>
-                    prev ? { ...prev, progress: Math.max(prev.progress ?? 0, nextPct) } : prev
-                  )
-                }
-              }
+              streamStore.applyEvent(evt)
             },
             { afterId: lastEventRef.current.lastId, signal: controller.signal }
           )
@@ -295,9 +270,18 @@ export function ProjectWorkspacePage() {
           if (cancelled) return
           setLiveRun(detail)
           setAiError(detail.error_message)
-          clearLogs()
+          streamStore.clear()
+          streamStore.setMeta({
+            runId: detail.id,
+            status: detail.status,
+            isRunning: false,
+            progress: detail.progress,
+            currentAgent: detail.current_agent,
+            failedAgent: detail.failed_agent,
+            errorMessage: detail.error_message,
+          })
           for (const ev of detail.events) {
-            applyEvent(ev)
+            streamStore.applyEvent(ev)
           }
         } catch {
           // ignore trace lookup failures when viewing old projects
@@ -313,16 +297,7 @@ export function ProjectWorkspacePage() {
         attachedRunIdRef.current = null
       }
     }
-  }, [
-    workspace?.active_run,
-    replayTrigger,
-    applyEvent,
-    clearLogs,
-    reload,
-    showToast,
-    setStages,
-    STAGE_PROGRESS_MAP,
-  ])
+  }, [workspace?.active_run, replayTrigger, reload, showToast, streamStore])
 
   React.useEffect(() => {
     if (!displayArtifacts) return
@@ -725,10 +700,7 @@ export function ProjectWorkspacePage() {
   const endpoints = displaySpec?.api?.endpoints ?? []
   const scaleMetrics = displaySpec?.scale_metrics ?? workspace.version?.scale_metrics
   const operations = displaySpec?.operations ?? []
-  const unresolvedFindings =
-    displaySpec?.review_findings && displaySpec.review_findings.length > 0
-      ? displaySpec.review_findings
-      : reviewFindings
+  const unresolvedFindings = displaySpec?.review_findings ?? []
 
   return (
     <div className="space-y-4 pb-16 lg:pb-0">
@@ -825,20 +797,14 @@ export function ProjectWorkspacePage() {
             </div>
           ) : null}
 
-          {!displayArtifacts ? (
-            <Card className="p-6">
-              <div className="space-y-2 text-sm">
-                <p className="font-semibold capitalize">
-                  Status: {liveRun?.status ?? workspace.project.status ?? "queued"}
-                  {liveRun?.current_agent ? ` · Current agent: ${liveRun.current_agent}` : ""}
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  {liveRun?.status === "failed" || liveRun?.status === "interrupted" || liveRun?.status === "cancelled"
-                    ? liveRun.error_message || "Run stopped before v1 completed. Use Retry in the Trace panel to resume from the failed agent."
-                    : "The specialized multi-agent team is building your architecture in the background. You can watch live progress in Chat & Trace, refresh, or navigate away safely."}
-                </p>
-              </div>
-            </Card>
+          {!displayArtifacts ||
+          (aiBusy &&
+            (liveRun?.kind === "generate" || liveRun?.kind === "regenerate")) ? (
+            <LiveRunMainView
+              streamStore={streamStore}
+              onCancel={() => void handleCancelRun()}
+              onRetry={liveRun ? () => void handleRetryRun() : undefined}
+            />
           ) : (
             <>
               {/* Center navigation tabs */}
@@ -1294,18 +1260,16 @@ export function ProjectWorkspacePage() {
 
         {/* Always-visible resizable Chat & Trace panel (mobile Sheet) */}
         <WorkspaceSidePanel
+          streamStore={streamStore}
           query={aiQuery}
           onQueryChange={setAiQuery}
           busy={aiBusy}
           chatHistory={chatHistory}
           error={aiError}
-          stages={stages}
           runStatus={liveRun?.status ?? workspace.project.status}
           progress={liveRun?.progress}
           currentAgent={liveRun?.current_agent}
           failedAgent={liveRun?.failed_agent}
-          planSteps={planSteps}
-          affectedAgents={affectedAgents}
           onSubmitRefine={handleSubmitRefine}
           onPlanScale={handlePlanScale}
           onRegenerate={handleRegenerate}
