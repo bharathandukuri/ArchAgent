@@ -1,0 +1,53 @@
+version: "3"
+
+env:
+  POSTGRES_USER: archagent
+  POSTGRES_PASSWORD: archagent
+  POSTGRES_DB: archagent
+  POSTGRES_PORT: "5432"
+  ADMINER_PORT: "8080"
+
+vars:
+  COMPOSE_CMD: docker compose -f docker-compose.yml -f docker-compose.dev.yml
+
+tasks:
+  up:
+    desc: Start local PostgreSQL container and wait until healthy
+    cmds:
+      - "{{.COMPOSE_CMD}} up -d --wait"
+
+  down:
+    desc: Stop local PostgreSQL container
+    cmds:
+      - "{{.COMPOSE_CMD}} down"
+
+  restart:
+    desc: Restart local PostgreSQL container
+    cmds:
+      - task: down
+      - task: up
+
+  reset:
+    desc: Stop PostgreSQL and wipe persistent volume
+    cmds:
+      - "{{.COMPOSE_CMD}} down -v"
+
+  status:
+    desc: Show PostgreSQL container status
+    cmds:
+      - "{{.COMPOSE_CMD}} ps"
+
+  logs:
+    desc: Tail PostgreSQL logs
+    cmds:
+      - "{{.COMPOSE_CMD}} logs -f postgres"
+
+  psql:
+    desc: Open interactive psql shell inside the PostgreSQL container
+    cmds:
+      - "{{.COMPOSE_CMD}} exec postgres psql -U $POSTGRES_USER -d $POSTGRES_DB"
+
+  tools:
+    desc: Start Postgres plus Adminer web UI on port 8080
+    cmds:
+      - "{{.COMPOSE_CMD}} --profile tools up -d"

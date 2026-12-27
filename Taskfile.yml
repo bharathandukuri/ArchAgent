@@ -1,0 +1,63 @@
+version: "3"
+
+env:
+  POSTGRES_USER: archagent
+  POSTGRES_PASSWORD: archagent
+  POSTGRES_DB: archagent
+  POSTGRES_PORT: "5432"
+  DATABASE_URL: postgresql+asyncpg://archagent:archagent@localhost:5432/archagent
+  OLLAMA_BASE_URL: http://localhost:11434
+  OLLAMA_MODEL: qwen3:4b
+  OLLAMA_CLASSIFIER_MODEL: qwen3:4b
+  OLLAMA_NUM_CTX: "8192"
+  OLLAMA_TIMEOUT_SECONDS: "120"
+  VITE_API_URL: http://127.0.0.1:8000
+
+includes:
+  db:
+    taskfile: ./database/Taskfile.yml
+    dir: ./database
+  backend:
+    taskfile: ./backend/Taskfile.yml
+    dir: ./backend
+  frontend:
+    taskfile: ./frontend/Taskfile.yml
+    dir: ./frontend
+
+tasks:
+  default:
+    desc: List all available tasks
+    cmds:
+      - task --list
+
+  setup:
+    desc: Start Postgres and install backend + frontend dependencies
+    cmds:
+      - task: db:up
+      - task: backend:install
+      - task: frontend:install
+
+  dev:services:
+    internal: true
+    deps:
+      - backend:dev
+      - frontend:dev
+
+  dev:
+    desc: Start Postgres, FastAPI backend, and Vite frontend together (no .env needed)
+    cmds:
+      - task: db:up
+      - task: dev:services
+
+  test:
+    desc: Ensure DB is up and run all backend + frontend tests and build checks
+    cmds:
+      - task: db:up
+      - task: backend:cov
+      - task: frontend:test
+      - task: frontend:build
+
+  stop:
+    desc: Stop local database containers
+    cmds:
+      - task: db:down

@@ -1,0 +1,4 @@
+include:
+  - path:
+      - ./database/docker-compose.yml
+      - ./database/docker-compose.dev.yml

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://raw.githubusercontent.com/jetify-com/devbox/0.14.0/.schema/devbox.schema.json",
+  "packages": [
+    "go-task@latest",
+    "python@3.12",
+    "uv@latest",
+    "nodejs@24",
+    "postgresql@16"
+  ],
+  "shell": {
+    "init_hook": [
+      "echo 'ArchAgent Studio devbox ready. Run `task --list` to see available commands.'"
+    ],
+    "scripts": {
+      "tasks": [
+        "task --list"
+      ]
+    }
+  }
+}

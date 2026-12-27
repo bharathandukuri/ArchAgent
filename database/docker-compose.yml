@@ -1,0 +1,21 @@
+name: archagent
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: archagent-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-archagent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-archagent}
+      POSTGRES_DB: ${POSTGRES_DB:-archagent}
+    volumes:
+      - archagent_pgdata:/var/lib/postgresql/data
+      - ./init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-archagent} -d ${POSTGRES_DB:-archagent}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  archagent_pgdata:
