@@ -149,8 +149,11 @@ def validate_hld(hld: HLDSpec, workload_needs: list[str] | None = None) -> set[s
         kinds_present.add(node.kind)
 
     if "untrusted_code" in needs:
-        has_queue = "queue" in kinds_present
-        has_worker = "worker" in kinds_present
+        has_queue = "queue" in kinds_present or any("queue" in n.id.lower() for n in hld.nodes)
+        has_worker = "worker" in kinds_present or any(
+            "worker" in n.id.lower() or "worker" in n.label.lower() or "runner" in n.id.lower()
+            for n in hld.nodes
+        )
         has_sandbox = "sandbox" in kinds_present or any(
             "sandbox" in n.id.lower() or "sandbox" in n.label.lower() or "sandbox" in n.technology.lower()
             for n in hld.nodes
@@ -160,7 +163,12 @@ def validate_hld(hld: HLDSpec, workload_needs: list[str] | None = None) -> set[s
                 "Workload need 'untrusted_code' requires a queue, worker, and isolated sandbox in HLD"
             )
     if "long_jobs" in needs:
-        if not ("queue" in kinds_present and ("worker" in kinds_present or "sandbox" in kinds_present)):
+        has_queue = "queue" in kinds_present or any("queue" in n.id.lower() for n in hld.nodes)
+        has_worker = "worker" in kinds_present or any(
+            "worker" in n.id.lower() or "worker" in n.label.lower()
+            for n in hld.nodes
+        )
+        if not (has_queue and has_worker):
             raise SpecValidationError("Workload need 'long_jobs' requires a queue and worker in HLD")
     if "file_storage" in needs:
         has_obj = "object_store" in kinds_present or any(
