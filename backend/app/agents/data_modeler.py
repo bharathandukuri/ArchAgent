@@ -27,7 +27,8 @@ class DataModelerAgent(BaseAgent[DataModelerInput, ERDSpec]):
         "You are the Data Modeler agent. Design a normalized relational PostgreSQL schema (ERD) with 2 to 10 tables "
         "supporting EVERY read and write operation (including MCQ questions/answers, test cases, submissions, etc. if required). "
         "Every table MUST have columns and at least one primary_key=true column. "
-        "Multi-table schemas MUST define foreign_keys linking related tables. "
+        "Every child table referencing another table MUST include non-empty foreign_keys objects pointing to existing tables and columns, e.g. "
+        'foreign_keys: [{"column": "assessment_id", "references_table": "assessments", "references_column": "id", "one_to_one": false}]. '
         "NEVER mark status, type, role, kind, or non-one-to-one foreign key columns as unique=true."
     )
 
