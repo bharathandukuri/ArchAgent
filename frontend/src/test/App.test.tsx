@@ -627,6 +627,32 @@ describe("ArchAgent Studio AI Elements, Background Runs, and Workspace", () => {
       if (url.endsWith("/restore")) {
         return new Response(JSON.stringify(v4Workspace))
       }
+      if (url.includes(`/api/projects/${MOCK_PROJECT.id}/files`)) {
+        return new Response(
+          JSON.stringify({
+            project_slug: MOCK_PROJECT.slug,
+            version_num: 4,
+            compared_to_version_num: 3,
+            removed_files: [],
+            files: [
+              {
+                path: `${MOCK_PROJECT.slug}/diagrams/hld.mmd`,
+                name: "hld.mmd",
+                language: "mermaid",
+                status: "changed",
+                content: "flowchart TD\n  client --> gateway",
+              },
+              {
+                path: `${MOCK_PROJECT.slug}/database/schema.sql`,
+                name: "schema.sql",
+                language: "sql",
+                status: "unchanged",
+                content: 'CREATE TABLE IF NOT EXISTS "urls" ("id" bigint PRIMARY KEY);',
+              },
+            ],
+          })
+        )
+      }
       throw new Error(`Unexpected fetch: ${url}`)
     })
     vi.stubGlobal("fetch", fetchMock)
@@ -681,5 +707,17 @@ describe("ArchAgent Studio AI Elements, Background Runs, and Workspace", () => {
     await waitFor(() => {
       expect(screen.getByText(/PostgreSQL DDL/i)).toBeInTheDocument()
     })
+
+    // Switch to Files tab -> File Tree + CodeBlock + Download all (.zip)
+    await user.click(screen.getByRole("tab", { name: "Files" }))
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^hld\.mmd/i })).toBeInTheDocument()
+    })
+    expect(screen.getByRole("link", { name: /Download all \(\.zip\)/i })).toHaveAttribute(
+      "href",
+      expect.stringContaining("/files.zip?v=4")
+    )
+    await user.click(screen.getByRole("button", { name: /^schema\.sql/i }))
+    expect(await screen.findByText(`${MOCK_PROJECT.slug}/database/schema.sql`)).toBeInTheDocument()
   })
 })

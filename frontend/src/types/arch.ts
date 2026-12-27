@@ -267,6 +267,24 @@ export interface VersionDiffResponse {
   diff: SpecDiff
 }
 
+export type FileDiffStatus = "added" | "changed" | "unchanged"
+
+export interface ProjectFileItem {
+  path: string
+  name: string
+  language: string
+  status: FileDiffStatus
+  content: string
+}
+
+export interface ProjectFilesResponse {
+  project_slug: string
+  version_num: number
+  compared_to_version_num: number | null
+  files: ProjectFileItem[]
+  removed_files: string[]
+}
+
 export type MutationOp =
   | { op: "upsert_node"; node: HLDNode }
   | { op: "remove_node"; node_id: string }

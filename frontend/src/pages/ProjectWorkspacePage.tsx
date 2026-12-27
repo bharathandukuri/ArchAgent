@@ -49,6 +49,7 @@ import {
   DirectEditDialogs,
   type DirectEditTarget,
 } from "@/components/workspace/DirectEditDialogs"
+import { FilesView } from "@/components/workspace/FilesView"
 import { VersionTimelineDrawer } from "@/components/workspace/VersionTimelineDrawer"
 import {
   WorkspaceSidePanel,
@@ -61,8 +62,10 @@ import {
   cancelBackgroundRun,
   deleteProject,
   diffProjectVersions,
+  diffProposalFiles,
   directEditProject,
   enqueueProjectRun,
+  getProjectFiles,
   getRunDetail,
   renameProject,
   repairMermaid,
@@ -77,11 +80,12 @@ import type {
   ArchSpecData,
   MutationBatch,
   OperationSpec,
+  ProjectFilesResponse,
   ProposalOut,
   VersionDiffResponse,
 } from "@/types/arch"
 
-export type WorkspaceTab = "hld" | "flows" | "data" | "api" | "assumptions" | "doc"
+export type WorkspaceTab = "hld" | "flows" | "data" | "api" | "assumptions" | "doc" | "files"
 
 const WORKSPACE_TABS: { key: WorkspaceTab; label: string }[] = [
   { key: "hld", label: "HLD" },
@@ -90,6 +94,7 @@ const WORKSPACE_TABS: { key: WorkspaceTab; label: string }[] = [
   { key: "api", label: "API" },
   { key: "assumptions", label: "Assumptions" },
   { key: "doc", label: "Doc" },
+  { key: "files", label: "Files" },
 ]
 
 function normalizeTab(raw: string | null): WorkspaceTab {
@@ -99,7 +104,8 @@ function normalizeTab(raw: string | null): WorkspaceTab {
     raw === "data" ||
     raw === "api" ||
     raw === "assumptions" ||
-    raw === "doc"
+    raw === "doc" ||
+    raw === "files"
   ) {
     return raw
   }
@@ -113,12 +119,17 @@ export function ProjectWorkspacePage() {
   const { showToast } = useToast()
 
   const versionParam = searchParams.get("v")
+  const selectedFileParam = searchParams.get("file")
   const activeTab = normalizeTab(searchParams.get("tab"))
 
   const { workspace, setWorkspace, loading, error, reload } = useProjectWorkspace(id, versionParam)
 
   const [proposal, setProposal] = React.useState<ProposalOut | null>(null)
   const [acceptingProposal, setAcceptingProposal] = React.useState(false)
+
+  const [filesData, setFilesData] = React.useState<ProjectFilesResponse | null>(null)
+  const [filesLoading, setFilesLoading] = React.useState(false)
+  const [filesError, setFilesError] = React.useState<string | null>(null)
 
   const [directTarget, setDirectTarget] = React.useState<DirectEditTarget>(null)
   const [directSaving, setDirectSaving] = React.useState(false)
@@ -297,12 +308,49 @@ export function ProjectWorkspacePage() {
     }
   }, [discardPending, hasUnsavedDocEdits, blocker])
 
-  const updateUrlParams = (updates: { tab?: WorkspaceTab; v?: string }) => {
-    const next = new URLSearchParams(searchParams)
-    if (updates.tab) next.set("tab", updates.tab)
-    if (updates.v) next.set("v", updates.v)
-    setSearchParams(next)
-  }
+  const updateUrlParams = React.useCallback(
+    (updates: { tab?: WorkspaceTab; v?: string; file?: string }) => {
+      const next = new URLSearchParams(searchParams)
+      if (updates.tab) next.set("tab", updates.tab)
+      if (updates.v) next.set("v", updates.v)
+      if (updates.file !== undefined) next.set("file", updates.file)
+      setSearchParams(next)
+    },
+    [searchParams, setSearchParams]
+  )
+
+  const loadFiles = React.useCallback(async () => {
+    if (!workspace || !workspace.version) return
+    setFilesLoading(true)
+    setFilesError(null)
+    try {
+      const data = proposal
+        ? await diffProposalFiles(
+            workspace.project.id,
+            proposal.base_version_num,
+            proposal.proposed_spec
+          )
+        : await getProjectFiles(workspace.project.id, workspace.version.version_num)
+      setFilesData(data)
+    } catch (err) {
+      setFilesError(err instanceof Error ? err.message : "Failed to load compiled files")
+    } finally {
+      setFilesLoading(false)
+    }
+  }, [workspace, proposal])
+
+  React.useEffect(() => {
+    if (activeTab === "files" && workspace?.version) {
+      void loadFiles()
+    }
+  }, [activeTab, workspace?.version, loadFiles])
+
+  const handleSelectFile = React.useCallback(
+    (filePath: string) => {
+      updateUrlParams({ file: filePath })
+    },
+    [updateUrlParams]
+  )
 
   const handleTabChange = (tab: WorkspaceTab) => {
     updateUrlParams({ tab })
@@ -1177,6 +1225,19 @@ export function ProjectWorkspacePage() {
                 </div>
               </CardContent>
             </Card>
+          ) : null}
+
+          {/* Tab: Files */}
+          {activeTab === "files" ? (
+            <FilesView
+              projectId={workspace.project.id}
+              filesData={filesData}
+              loading={filesLoading}
+              error={filesError}
+              selectedFilePath={selectedFileParam}
+              onSelectFile={handleSelectFile}
+              onRetry={() => void loadFiles()}
+            />
           ) : null}
             </>
           )}

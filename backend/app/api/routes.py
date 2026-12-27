@@ -6,12 +6,17 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.compilers import compile_all
+from app.compilers.files_compiler import (
+    CompiledFilesOut,
+    build_files_zip_bytes,
+    compile_project_files,
+)
 from app.db.models import AgentRun, Project, SpecVersion
 from app.db.repository import ProjectRepository
 from app.db.session import get_db_session
@@ -1450,3 +1455,108 @@ async def update_assumptions(
     reloaded = await repo.get_project(project_id)
     assert reloaded is not None
     return _build_workspace_response(reloaded, new_version)
+
+
+class FilesDiffRequest(BaseModel):
+    base_version_num: int | None = None
+    spec: dict[str, Any]
+
+
+@router.get("/projects/{project_id}/files", response_model=CompiledFilesOut)
+async def get_project_files(
+    project_id: uuid.UUID,
+    v: int | None = None,
+    session: AsyncSession = Depends(get_db_session),
+) -> CompiledFilesOut:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None or not project.versions:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    target_v = (
+        next((ver for ver in project.versions if ver.version_num == v), None)
+        if v is not None
+        else project.versions[-1]
+    )
+    if target_v is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Version not found")
+
+    prev_v = None
+    if target_v.parent_version_id is not None:
+        prev_v = next((ver for ver in project.versions if ver.id == target_v.parent_version_id), None)
+    if prev_v is None:
+        idx = next((i for i, ver in enumerate(project.versions) if ver.id == target_v.id), 0)
+        if idx > 0:
+            prev_v = project.versions[idx - 1]
+
+    return compile_project_files(
+        slug=project.slug,
+        version_num=target_v.version_num,
+        spec=ArchitectureSpec.model_validate(target_v.arch_spec),
+        baseline_spec=ArchitectureSpec.model_validate(prev_v.arch_spec) if prev_v else None,
+        compared_to_version_num=prev_v.version_num if prev_v else None,
+    )
+
+
+@router.post("/projects/{project_id}/files/diff", response_model=CompiledFilesOut)
+async def diff_proposal_files(
+    project_id: uuid.UUID,
+    body: FilesDiffRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> CompiledFilesOut:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None or not project.versions:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    base_v = (
+        next((ver for ver in project.versions if ver.version_num == body.base_version_num), None)
+        if body.base_version_num is not None
+        else project.versions[-1]
+    )
+    if base_v is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Base version not found")
+
+    try:
+        proposed = ArchitectureSpec.model_validate(body.spec)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+    return compile_project_files(
+        slug=project.slug,
+        version_num=base_v.version_num,
+        spec=proposed,
+        baseline_spec=ArchitectureSpec.model_validate(base_v.arch_spec),
+        compared_to_version_num=base_v.version_num,
+    )
+
+
+@router.get("/projects/{project_id}/files.zip")
+async def download_project_files_zip(
+    project_id: uuid.UUID,
+    v: int | None = None,
+    session: AsyncSession = Depends(get_db_session),
+) -> Response:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None or not project.versions:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    target_v = (
+        next((ver for ver in project.versions if ver.version_num == v), None)
+        if v is not None
+        else project.versions[-1]
+    )
+    if target_v is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Version not found")
+
+    zip_bytes = build_files_zip_bytes(
+        slug=project.slug,
+        spec=ArchitectureSpec.model_validate(target_v.arch_spec),
+    )
+    filename = f"{project.slug}-v{target_v.version_num}.zip"
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

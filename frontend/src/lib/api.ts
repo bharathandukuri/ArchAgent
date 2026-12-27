@@ -5,6 +5,7 @@ import type {
   HealthStatus,
   MutationBatch,
   OperationSpec,
+  ProjectFilesResponse,
   ProjectMatch,
   ProjectSummary,
   ProjectWorkspaceResponse,
@@ -293,6 +294,33 @@ export async function diffProjectVersions(
 ): Promise<VersionDiffResponse> {
   const res = await fetch(`/api/projects/${projectId}/diff?from_v=${fromV}&to_v=${toV}`)
   return handleJson<VersionDiffResponse>(res)
+}
+
+export async function getProjectFiles(
+  projectId: string,
+  versionNum?: number
+): Promise<ProjectFilesResponse> {
+  const qs = versionNum !== undefined ? `?v=${versionNum}` : ""
+  const res = await fetch(`/api/projects/${projectId}/files${qs}`)
+  return handleJson<ProjectFilesResponse>(res)
+}
+
+export async function diffProposalFiles(
+  projectId: string,
+  baseVersionNum: number,
+  spec: ArchSpecData
+): Promise<ProjectFilesResponse> {
+  const res = await fetch(`/api/projects/${projectId}/files/diff`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ base_version_num: baseVersionNum, spec }),
+  })
+  return handleJson<ProjectFilesResponse>(res)
+}
+
+export function getProjectFilesZipUrl(projectId: string, versionNum?: number): string {
+  const qs = versionNum !== undefined ? `?v=${versionNum}` : ""
+  return `/api/projects/${projectId}/files.zip${qs}`
 }
 
 export async function updateAssumptions(
