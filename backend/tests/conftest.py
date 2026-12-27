@@ -11,6 +11,7 @@ from app.schemas.spec import (
     HLDNode,
     HLDSpec,
     LLDSpec,
+    OperationSpec,
     ScaleMetrics,
     SequenceFlow,
     SequenceStep,
@@ -22,15 +23,74 @@ from app.schemas.spec import (
 def sample_scale_metrics() -> ScaleMetrics:
     return ScaleMetrics(
         dau=1_000_000,
+        dau_reason="Provided in requirements",
         avg_rps=1_500.0,
         peak_rps=6_000.0,
         read_write_ratio="100:1",
         avg_payload_kb=2.0,
+        daily_storage_gb=2.47,
         retention_years=5,
         p99_latency_ms=80,
         availability_sla="99.95%",
+        provenance={
+            "dau": "given",
+            "avg_rps": "calculated",
+            "peak_rps": "calculated",
+            "read_write_ratio": "calculated",
+            "avg_payload_kb": "calculated",
+            "daily_storage_gb": "calculated",
+            "retention_years": "assumed",
+            "p99_latency_ms": "given",
+            "availability_sla": "given",
+        },
         assumed_fields=["retention_years"],
     )
+
+
+@pytest.fixture
+def sample_operations() -> list[OperationSpec]:
+    return [
+        OperationSpec(
+            id="create_short_url",
+            name="Create short URL",
+            actor="User",
+            kind="write",
+            calls_per_user_per_day=1.0,
+            payload_kb=1.5,
+        ),
+        OperationSpec(
+            id="resolve_short_url",
+            name="Resolve short URL",
+            actor="Visitor",
+            kind="read",
+            calls_per_user_per_day=100.0,
+            payload_kb=0.5,
+        ),
+        OperationSpec(
+            id="view_url_stats",
+            name="View URL analytics",
+            actor="User",
+            kind="read",
+            calls_per_user_per_day=2.0,
+            payload_kb=4.0,
+        ),
+        OperationSpec(
+            id="list_user_urls",
+            name="List user URLs",
+            actor="User",
+            kind="read",
+            calls_per_user_per_day=3.0,
+            payload_kb=6.0,
+        ),
+        OperationSpec(
+            id="delete_short_url",
+            name="Delete short URL",
+            actor="User",
+            kind="write",
+            calls_per_user_per_day=0.2,
+            payload_kb=0.5,
+        ),
+    ]
 
 
 @pytest.fixture
@@ -164,6 +224,7 @@ def sample_api() -> APISpec:
                 auth_required=True,
                 rate_limit_rpm=120,
                 tables_touched=["short_urls", "users"],
+                operation_ids=["create_short_url", "delete_short_url"],
                 request_schema={"long_url": "string"},
                 response_schema={"short_code": "string", "short_url": "string"},
             ),
@@ -175,6 +236,7 @@ def sample_api() -> APISpec:
                 auth_required=False,
                 rate_limit_rpm=6000,
                 tables_touched=["short_urls"],
+                operation_ids=["resolve_short_url", "view_url_stats", "list_user_urls"],
                 request_schema={},
                 response_schema={"long_url": "string"},
             ),
@@ -185,6 +247,7 @@ def sample_api() -> APISpec:
 @pytest.fixture
 def sample_spec(
     sample_scale_metrics: ScaleMetrics,
+    sample_operations: list[OperationSpec],
     sample_hld: HLDSpec,
     sample_erd: ERDSpec,
     sample_lld: LLDSpec,
@@ -193,6 +256,8 @@ def sample_spec(
     return ArchitectureSpec(
         title="URL Shortener",
         summary="High-throughput URL shortening and redirect platform.",
+        actors=["User", "Visitor"],
+        operations=sample_operations,
         scale_metrics=sample_scale_metrics,
         hld=sample_hld,
         erd=sample_erd,

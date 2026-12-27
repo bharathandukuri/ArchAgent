@@ -39,6 +39,7 @@ export type ProjectOptionKey =
   | "sequence"
   | "database"
   | "api-spec"
+  | "assumptions"
   | "refine"
   | "versions"
 
@@ -71,6 +72,11 @@ export const PROJECT_OPTIONS: {
     key: "api-spec",
     label: "API Spec",
     description: "OpenAPI 3.1 YAML specification with path parameters and schemas.",
+  },
+  {
+    key: "assumptions",
+    label: "Assumptions",
+    description: "Edit DAU and operation rates to recalculate derived scale without an LLM call.",
   },
   {
     key: "refine",

@@ -1,5 +1,6 @@
 import type {
   HealthStatus,
+  OperationSpec,
   ProjectSummary,
   ProjectWorkspaceResponse,
   RefineResponse,
@@ -160,6 +161,25 @@ export async function refineProjectStream(
     signal,
   })
   return consumeSseStream<RefineResponse>(res, onEvent)
+}
+
+export async function updateAssumptions(
+  projectId: string,
+  payload: {
+    dau?: number
+    operations?: OperationSpec[]
+    retention_years?: number
+    p99_latency_ms?: number
+    availability_sla?: string
+    base_version_num?: number
+  }
+): Promise<ProjectWorkspaceResponse> {
+  const res = await fetch(`/api/projects/${projectId}/assumptions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })
+  return handleJson<ProjectWorkspaceResponse>(res)
 }
 
 export async function repairMermaid(

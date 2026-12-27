@@ -45,15 +45,24 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
         "intent": "generate",
         "title": sample_spec.title,
         "summary": sample_spec.summary,
-        "missing_numbers": ["retention_years"],
-        "scale_metrics": sample_spec.scale_metrics.model_dump(),
+        "user_scale": {"dau": 1_000_000, "p99_latency_ms": 80, "availability_sla": "99.95%"},
         "clarifying_questions": [],
+    }
+    ops_payload = {
+        "actors": sample_spec.actors,
+        "proposed_dau": 50_000,
+        "proposed_dau_reason": "Default link shortener",
+        "proposed_retention_years": 5,
+        "proposed_p99_latency_ms": 100,
+        "proposed_availability_sla": "99.9%",
+        "operations": [op.model_dump() for op in sample_spec.operations],
     }
 
     respx.post("http://localhost:11434/api/chat").mock(
         side_effect=[
             # 1. generate
             _ollama_chat_resp(scope_payload),
+            _ollama_chat_resp(ops_payload),
             _ollama_chat_resp(sample_spec.hld.model_dump()),
             _ollama_chat_resp(sample_spec.erd.model_dump()),
             _ollama_chat_resp(sample_spec.lld.model_dump()),
@@ -76,6 +85,7 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
             _ollama_chat_resp({"repaired_code": "flowchart TD\n  A[Client] --> B[API]"}),
             # 5. stream generate
             _ollama_chat_resp(scope_payload),
+            _ollama_chat_resp(ops_payload),
             _ollama_chat_resp(sample_spec.hld.model_dump()),
             _ollama_chat_resp(sample_spec.erd.model_dump()),
             _ollama_chat_resp(sample_spec.lld.model_dump()),
@@ -98,8 +108,7 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
                     "intent": "off_topic",
                     "title": "Off topic",
                     "summary": "Not architecture",
-                    "missing_numbers": [],
-                    "scale_metrics": sample_spec.scale_metrics.model_dump(),
+                    "user_scale": {},
                     "clarifying_questions": ["Ask about software architecture."],
                 }
             ),
@@ -224,6 +233,17 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
             assert ref_events[-1]["type"] == "complete"
             assert ref_events[-1]["data"]["version"]["version_num"] == 2
 
+            # Update assumptions deterministically (no LLM call!)
+            assump = await client.post(
+                f"/api/projects/{project_id}/assumptions",
+                json={"dau": 2_000_000, "base_version_num": 1},
+            )
+            assert assump.status_code == 200
+            assert assump.json()["version"]["version_num"] == 3
+            assert assump.json()["version"]["scale_metrics"]["dau"] == 2_000_000
+            assert assump.json()["version"]["scale_metrics"]["provenance"]["dau"] == "given"
+            assert assump.json()["version"]["scale_metrics"]["provenance"]["avg_rps"] == "calculated"
+
             # Off-topic returns 422
             bad_gen = await client.post(
                 "/api/projects/generate",
@@ -262,13 +282,22 @@ async def test_refine_from_older_version_branches_parent_and_increments_latest_p
         "intent": "generate",
         "title": sample_spec.title,
         "summary": sample_spec.summary,
-        "missing_numbers": [],
-        "scale_metrics": sample_spec.scale_metrics.model_dump(),
+        "user_scale": {},
         "clarifying_questions": [],
+    }
+    ops_payload = {
+        "actors": sample_spec.actors,
+        "proposed_dau": 50_000,
+        "proposed_dau_reason": "Default link shortener",
+        "proposed_retention_years": 5,
+        "proposed_p99_latency_ms": 100,
+        "proposed_availability_sla": "99.9%",
+        "operations": [op.model_dump() for op in sample_spec.operations],
     }
     respx.post("http://localhost:11434/api/chat").mock(
         side_effect=[
             _ollama_chat_resp(scope_payload),
+            _ollama_chat_resp(ops_payload),
             _ollama_chat_resp(sample_spec.hld.model_dump()),
             _ollama_chat_resp(sample_spec.erd.model_dump()),
             _ollama_chat_resp(sample_spec.lld.model_dump()),

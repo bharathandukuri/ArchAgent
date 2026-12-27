@@ -118,9 +118,15 @@ def validate_lld(lld: LLDSpec, valid_node_ids: set[str]) -> None:
                 )
 
 
-def validate_api(api: APISpec, valid_node_ids: set[str], valid_table_names: set[str]) -> None:
+def validate_api(
+    api: APISpec,
+    valid_node_ids: set[str],
+    valid_table_names: set[str],
+    valid_operation_ids: set[str] | None = None,
+) -> None:
     if not api.endpoints:
         raise SpecValidationError("API endpoints list cannot be empty")
+    covered_ops: set[str] = set()
     for ep in api.endpoints:
         if ep.service_id not in valid_node_ids:
             raise SpecValidationError(
@@ -131,6 +137,20 @@ def validate_api(api: APISpec, valid_node_ids: set[str], valid_table_names: set[
                 raise SpecValidationError(
                     f"API endpoint '{ep.method} {ep.path}' references missing table '{tbl}'"
                 )
+        if valid_operation_ids is not None:
+            for op_id in ep.operation_ids:
+                if op_id not in valid_operation_ids:
+                    raise SpecValidationError(
+                        f"API endpoint '{ep.method} {ep.path}' references unknown operation '{op_id}'"
+                    )
+                covered_ops.add(op_id)
+
+    if valid_operation_ids:
+        uncovered = sorted(valid_operation_ids - covered_ops)
+        if uncovered:
+            raise SpecValidationError(
+                f"Every operation must map to at least one API endpoint; unmapped operations: {', '.join(uncovered)}"
+            )
 
 
 def validate_architecture_spec(spec: ArchitectureSpec) -> None:
@@ -138,4 +158,5 @@ def validate_architecture_spec(spec: ArchitectureSpec) -> None:
     node_ids = validate_hld(spec.hld)
     table_names = validate_erd(spec.erd)
     validate_lld(spec.lld, node_ids)
-    validate_api(spec.api, node_ids, table_names)
+    valid_ops = {op.id for op in spec.operations} if spec.operations else None
+    validate_api(spec.api, node_ids, table_names, valid_operation_ids=valid_ops)

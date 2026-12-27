@@ -277,6 +277,7 @@ def test_apply_mutations_table_endpoint_sequence_and_remove_edge(sample_spec):
                     summary="Get click analytics",
                     service_id="shortener_svc",
                     tables_touched=["click_events", "short_urls"],
+                    operation_ids=["resolve_short_url", "view_url_stats", "list_user_urls"],
                 )
             ),
             RemoveEndpointOp(method="GET", path="/urls/{code}"),

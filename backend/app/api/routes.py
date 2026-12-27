@@ -16,15 +16,31 @@ from app.db.repository import ProjectRepository
 from app.db.session import get_db_session
 from app.llm.ollama_client import OllamaClient, OllamaUnavailableError
 from app.llm.pipeline import ArchPipeline, PipelineError, make_stream_event
-from app.schemas.spec import ArchitectureSpec, CompiledArtifacts, ScaleMetrics
+from app.schemas.sizing import recalculate_spec_assumptions
+from app.schemas.spec import (
+    ArchitectureSpec,
+    CompiledArtifacts,
+    OperationSpec,
+    ScaleMetrics,
+    UserGivenScale,
+)
 
 router = APIRouter(prefix="/api")
 
 
 class GenerateRequest(BaseModel):
     prompt: str = Field(min_length=5, max_length=4000)
-    scale_overrides: ScaleMetrics | None = None
+    scale_overrides: UserGivenScale | ScaleMetrics | None = None
     model: str | None = None
+
+
+class UpdateAssumptionsRequest(BaseModel):
+    dau: int | None = Field(default=None, ge=1)
+    operations: list[OperationSpec] | None = None
+    retention_years: int | None = Field(default=None, ge=1, le=50)
+    p99_latency_ms: int | None = Field(default=None, ge=1)
+    availability_sla: str | None = None
+    base_version_num: int | None = None
 
 
 class RefineRequest(BaseModel):
@@ -517,3 +533,43 @@ async def repair_mermaid(body: MermaidRepairRequest, request: Request) -> Mermai
     except PipelineError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     return MermaidRepairResponse(repaired_code=repaired)
+
+
+@router.post("/projects/{project_id}/assumptions", response_model=ProjectWorkspaceResponse)
+async def update_assumptions(
+    project_id: uuid.UUID,
+    body: UpdateAssumptionsRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> ProjectWorkspaceResponse:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None or not project.versions:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    base_version = (
+        next((v for v in project.versions if v.version_num == body.base_version_num), None)
+        if body.base_version_num is not None
+        else project.versions[-1]
+    )
+    if base_version is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Base version not found")
+
+    current_spec = ArchitectureSpec.model_validate(base_version.arch_spec)
+    updated_spec = recalculate_spec_assumptions(
+        current_spec,
+        dau=body.dau,
+        operations=body.operations,
+        retention_years=body.retention_years,
+        p99_latency_ms=body.p99_latency_ms,
+        availability_sla=body.availability_sla,
+    )
+    new_version = await repo.add_version(
+        project=project,
+        parent_version=base_version,
+        user_prompt="Updated scale assumptions",
+        spec=updated_spec,
+        change_summary="Recalculated scale from assumptions",
+    )
+    reloaded = await repo.get_project(project_id)
+    assert reloaded is not None
+    return _build_workspace_response(reloaded, new_version)

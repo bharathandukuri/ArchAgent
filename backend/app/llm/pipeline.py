@@ -11,6 +11,7 @@ from app.config import Settings
 from app.llm.ollama_client import OllamaClient
 from app.schemas.dynamic import build_api_json_schema, build_lld_json_schema
 from app.schemas.mutations import MutationError, RefineResponsePayload, apply_mutations
+from app.schemas.sizing import build_initial_scale_metrics, compute_scale_from_operations
 from app.schemas.spec import (
     APISpec,
     ArchitectureSpec,
@@ -19,7 +20,9 @@ from app.schemas.spec import (
     IntentClassification,
     LLDSpec,
     NarrativeSpec,
+    OperationsSpec,
     ScaleMetrics,
+    UserGivenScale,
 )
 from app.validators.spec_validator import (
     SpecValidationError,
@@ -152,25 +155,23 @@ class ArchPipeline:
         self,
         user_prompt: str,
         *,
-        scale_overrides: ScaleMetrics | None = None,
+        scale_overrides: ScaleMetrics | UserGivenScale | None = None,
         model: str | None = None,
         on_event: EventCallback | None = None,
     ) -> GenerateResult:
         target_model = model or self.settings.ollama_model
 
-        # Step 1: Scope & Quantitative Numbers Extraction
+        # Step 1: Scope & User-Given Numbers Extraction (no defaults invented!)
         scope: IntentClassification = await self._run_step(
             step_name="scope",
             model=self.settings.ollama_classifier_model if not model else target_model,
             think=False,
-            start_message="Analyzing requirements and extracting scale numbers...",
+            start_message="Analyzing requirements and extracting user-provided numbers...",
             system_prompt=(
                 "You are a software architecture intake analyst. "
-                "Classify whether the user request is a software system design request ('generate'), "
-                "or 'off_topic' if unrelated to software architecture. "
-                "Extract quantitative scale numbers (dau, avg_rps, peak_rps, read_write_ratio, "
-                "avg_payload_kb, retention_years, p99_latency_ms, availability_sla). "
-                "For any missing numbers, supply realistic engineering defaults and list those field names in assumed_fields and missing_numbers."
+                "Classify any software/app/system design request as intent='generate' EVEN IF NO NUMBERS ARE GIVEN. "
+                "Only set intent='off_topic' if completely unrelated to software systems. "
+                "In user_scale, ONLY populate fields explicitly stated by the user; leave unmentioned fields null. Do NOT invent defaults."
             ),
             user_prompt=f"<user_request>\n{user_prompt}\n</user_request>",
             json_schema=IntentClassification.model_json_schema(),
@@ -178,14 +179,58 @@ class ArchPipeline:
             on_event=on_event,
         )
 
-        if scope.intent in ("off_topic", "clarify"):
+        if scope.intent == "off_topic":
             hint = " ".join(scope.clarifying_questions) or scope.summary
             raise PipelineError(f"Cannot generate architecture: {hint}")
 
-        effective_scale = scale_overrides or scope.scale_metrics
-        scale_context = json.dumps(effective_scale.model_dump(), indent=2)
+        # Step 2: Operations & App-Specific DAU Proposal
+        def _validate_ops_dict(d: dict[str, Any]) -> OperationsSpec:
+            ops = OperationsSpec.model_validate(d)
+            seen_ids: set[str] = set()
+            for op in ops.operations:
+                if op.id in seen_ids:
+                    raise SpecValidationError(f"Duplicate operation id: {op.id}")
+                seen_ids.add(op.id)
+            return ops
 
-        # Step 2: High-Level Design (HLD)
+        ops_spec: OperationsSpec = await self._run_step(
+            step_name="operations",
+            model=target_model,
+            think=False,
+            start_message="Identifying actors, core operations, and application traffic profile...",
+            system_prompt=(
+                "Identify the actors and 5 to 12 core operations specific to this application. "
+                "For each operation provide a snake_case id, name, actor, kind ('read' or 'write'), "
+                "realistic calls_per_user_per_day, and payload_kb. "
+                "Also propose a realistic demo proposed_dau with a concise one-line proposed_dau_reason specific to this app's domain, "
+                "plus proposed_retention_years, proposed_p99_latency_ms, and proposed_availability_sla. Do NOT compute RPS or storage totals."
+            ),
+            user_prompt=f"System: {scope.title}\nSummary: {scope.summary}\nRequirements: {user_prompt}",
+            json_schema=OperationsSpec.model_json_schema(),
+            validator=_validate_ops_dict,
+            on_event=on_event,
+        )
+
+        # Deterministic Python arithmetic — user numbers always win
+        if isinstance(scale_overrides, ScaleMetrics):
+            effective_scale = scale_overrides
+        elif isinstance(scale_overrides, UserGivenScale):
+            effective_scale = build_initial_scale_metrics(scale_overrides, ops_spec)
+        else:
+            effective_scale = build_initial_scale_metrics(scope.user_scale, ops_spec)
+
+        scale_context = json.dumps(effective_scale.model_dump(), indent=2)
+        ops_summary = json.dumps(
+            {
+                "actors": ops_spec.actors,
+                "operations": [op.model_dump() for op in ops_spec.operations],
+            },
+            indent=2,
+        )
+        op_ids = [op.id for op in ops_spec.operations]
+        valid_op_set = set(op_ids)
+
+        # Step 3: High-Level Design (HLD) — start simple, justify any cache/queue/replica with numbers
         def _validate_hld_dict(d: dict[str, Any]) -> HLDSpec:
             hld = HLDSpec.model_validate(d)
             validate_hld(hld)
@@ -195,16 +240,16 @@ class ArchPipeline:
             step_name="hld",
             model=target_model,
             think=False,
-            start_message="Designing High-Level Architecture (services, stores, edges)...",
+            start_message="Designing simplest High-Level Architecture that meets current numbers...",
             system_prompt=(
-                "Design a High-Level Architecture (HLD). "
+                "Design the SIMPLEST High-Level Architecture (HLD) that meets the current scale numbers. "
                 "Include between 3 and 15 nodes across layers (edge, compute, async, data, external). "
-                "Every node MUST have at least one edge (no orphans), and every edge source/target must match a node id. "
-                "Use concise snake_case node IDs."
+                "Only add a cache, message queue, or replica if justified by the RPS/latency/SLA numbers, and state which number justifies it in node.justification. "
+                "Every node MUST have at least one edge (no orphans), and every edge source/target must match a node id."
             ),
             user_prompt=(
                 f"System: {scope.title}\nSummary: {scope.summary}\n"
-                f"Requirements: {user_prompt}\nScale Metrics:\n{scale_context}"
+                f"Requirements: {user_prompt}\nScale Metrics:\n{scale_context}\nOperations:\n{ops_summary}"
             ),
             json_schema=HLDSpec.model_json_schema(),
             validator=_validate_hld_dict,
@@ -213,7 +258,7 @@ class ArchPipeline:
         node_ids = [n.id for n in hld.nodes]
         valid_node_set = set(node_ids)
 
-        # Step 3: Database Schema (ERD)
+        # Step 4: Database Schema (ERD)
         def _validate_erd_dict(d: dict[str, Any]) -> ERDSpec:
             erd = ERDSpec.model_validate(d)
             validate_erd(erd)
@@ -225,13 +270,13 @@ class ArchPipeline:
             think=False,
             start_message="Modeling PostgreSQL Entity-Relationship Schema...",
             system_prompt=(
-                "Design a normalized relational database schema (ERD) with 2 to 10 tables. "
+                "Design a normalized relational database schema (ERD) with 2 to 10 tables supporting all operations. "
                 "Every table MUST have columns and at least one primary_key=true column. "
                 "All foreign_keys must reference existing tables and columns."
             ),
             user_prompt=(
                 f"System: {scope.title}\nSummary: {scope.summary}\n"
-                f"HLD Nodes: {', '.join(node_ids)}\nScale Metrics:\n{scale_context}"
+                f"HLD Nodes: {', '.join(node_ids)}\nOperations:\n{ops_summary}\nScale Metrics:\n{scale_context}"
             ),
             json_schema=ERDSpec.model_json_schema(),
             validator=_validate_erd_dict,
@@ -240,7 +285,7 @@ class ArchPipeline:
         table_names = [t.name for t in erd.tables]
         valid_table_set = set(table_names)
 
-        # Step 4: Component Interactions (LLD Sequence Flows) with dynamic enum
+        # Step 5: Component Interactions (LLD Sequence Flows) with dynamic enum
         lld_schema = build_lld_json_schema(node_ids)
 
         def _validate_lld_dict(d: dict[str, Any]) -> LLDSpec:
@@ -254,45 +299,48 @@ class ArchPipeline:
             think=False,
             start_message="Generating sequence interaction flows...",
             system_prompt=(
-                "Design 1 to 3 key Sequence Flows showing component interactions. "
+                "Design 1 to 3 key Sequence Flows showing component interactions for the core operations. "
                 f"from_id and to_id MUST come strictly from: {node_ids}."
             ),
             user_prompt=(
                 f"System: {scope.title}\nRequirements: {user_prompt}\n"
-                f"HLD Nodes: {json.dumps([n.model_dump(include={'id', 'label', 'kind'}) for n in hld.nodes])}"
+                f"HLD Nodes: {json.dumps([n.model_dump(include={'id', 'label', 'kind'}) for n in hld.nodes])}\n"
+                f"Operations:\n{ops_summary}"
             ),
             json_schema=lld_schema,
             validator=_validate_lld_dict,
             on_event=on_event,
         )
 
-        # Step 5: API Specifications with dynamic enums
-        api_schema = build_api_json_schema(node_ids, table_names)
+        # Step 6: API Specifications with dynamic enums for service_id, tables_touched, and operation_ids
+        api_schema = build_api_json_schema(node_ids, table_names, operation_ids=op_ids)
 
         def _validate_api_dict(d: dict[str, Any]) -> APISpec:
             api = APISpec.model_validate(d)
-            validate_api(api, valid_node_set, valid_table_set)
+            validate_api(api, valid_node_set, valid_table_set, valid_operation_ids=valid_op_set)
             return api
 
         api: APISpec = await self._run_step(
             step_name="api",
             model=target_model,
             think=False,
-            start_message="Generating API endpoint specifications...",
+            start_message="Generating API endpoints covering all core operations...",
             system_prompt=(
-                "Design REST API endpoints for the system. "
-                f"service_id MUST be one of {node_ids} and tables_touched items MUST be from {table_names}."
+                "Design REST API endpoints covering EVERY operation in the operations list. "
+                f"service_id MUST be one of {node_ids}, tables_touched items MUST be from {table_names}, "
+                f"and each endpoint's operation_ids MUST list the operation IDs it implements from {op_ids}. "
+                "Every single operation ID must be mapped to at least one endpoint."
             ),
             user_prompt=(
                 f"System: {scope.title}\nRequirements: {user_prompt}\n"
-                f"Tables: {table_names}\nServices: {node_ids}"
+                f"Tables: {table_names}\nServices: {node_ids}\nOperations:\n{ops_summary}"
             ),
             json_schema=api_schema,
             validator=_validate_api_dict,
             on_event=on_event,
         )
 
-        # Step 6: Architectural Trade-offs & Risks
+        # Step 7: Architectural Trade-offs & Risks
         narrative: NarrativeSpec = await self._run_step(
             step_name="narrative",
             model=target_model,
@@ -311,6 +359,8 @@ class ArchPipeline:
         spec = ArchitectureSpec(
             title=scope.title,
             summary=scope.summary,
+            actors=ops_spec.actors,
+            operations=ops_spec.operations,
             scale_metrics=effective_scale,
             hld=hld,
             erd=erd,
@@ -320,7 +370,7 @@ class ArchPipeline:
             risks=narrative.risks,
         )
         validate_architecture_spec(spec)
-        return GenerateResult(spec=spec, missing_numbers=scope.missing_numbers)
+        return GenerateResult(spec=spec, missing_numbers=effective_scale.assumed_fields)
 
     async def refine(
         self,
@@ -357,7 +407,7 @@ class ArchPipeline:
                 "You are a software architect assisting with an existing ArchitectureSpec. "
                 "If the user asks a question, critique, or explanation without changing the design, set mode='qa' and provide 'answer' with mutations=null. "
                 "If the user requests a change (adding services, tables, endpoints, or changing scale numbers), set mode='modify' and emit named entity operations in 'mutations' (upsert_node, remove_node, add_edge, remove_edge, upsert_table, remove_table, upsert_endpoint, remove_endpoint, upsert_sequence_flow, remove_sequence_flow, update_scale). "
-                "Ensure all referenced node IDs and table names remain consistent and no orphan nodes remain."
+                "Ensure all referenced node IDs, table names, and operation_ids remain consistent and no orphan nodes remain."
             ),
             user_prompt=f"Current ArchitectureSpec:\n{spec_json}\n\nUser Query:\n{query}",
             json_schema=RefineResponsePayload.model_json_schema(),

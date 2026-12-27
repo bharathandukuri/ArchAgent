@@ -1,7 +1,8 @@
 import * as React from "react"
 import { AlertTriangle, Copy, Download, Send, Wrench } from "lucide-react"
-import { Link, useBlocker, useParams, useSearchParams } from "react-router-dom"
+import { Link, useBlocker, useNavigate, useParams, useSearchParams } from "react-router-dom"
 
+import { AssumptionsTable } from "@/components/AssumptionsTable"
 import { DiagramCanvas } from "@/components/DiagramCanvas"
 import { MarkdownPreview, toggleTaskAtLine } from "@/components/markdown-preview"
 import {
@@ -33,11 +34,13 @@ import {
 import { Textarea } from "@/components/ui/textarea"
 import { useProjectWorkspace } from "@/hooks/useProjectWorkspace"
 import { useStreamLogs } from "@/hooks/useStreamLogs"
-import { refineProjectStream, repairMermaid } from "@/lib/api"
+import { refineProjectStream, repairMermaid, updateAssumptions } from "@/lib/api"
 import { downloadTextFile, PROJECT_OPTIONS, type ProjectOptionKey } from "@/lib/presets"
+import type { OperationSpec } from "@/types/arch"
 
 export function ProjectOptionPage() {
   const { id, option } = useParams<{ id: string; option: string }>()
+  const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const versionParam = searchParams.get("v")
   const { showToast } = useToast()
@@ -59,6 +62,7 @@ export function ProjectOptionPage() {
 
   const [refineQuery, setRefineQuery] = React.useState("")
   const [refining, setRefining] = React.useState(false)
+  const [savingAssumptions, setSavingAssumptions] = React.useState(false)
   const [lastAnswer, setLastAnswer] = React.useState<{ text: string; mutated: boolean } | null>(null)
   const { stages, applyEvent, clear: clearLogs } = useStreamLogs()
   const abortRef = React.useRef<AbortController | null>(null)
@@ -96,6 +100,14 @@ export function ProjectOptionPage() {
   }, [hasUnsavedDocEdits])
 
   const blocker = useBlocker(hasUnsavedDocEdits)
+  const [discardPending, setDiscardPending] = React.useState(false)
+
+  React.useEffect(() => {
+    if (discardPending && !hasUnsavedDocEdits && blocker.state === "blocked") {
+      setDiscardPending(false)
+      blocker.proceed()
+    }
+  }, [discardPending, hasUnsavedDocEdits, blocker])
 
   const handleVersionChange = (nextV: string | null) => {
     if (!nextV) return
@@ -273,15 +285,15 @@ export function ProjectOptionPage() {
       {/* Quick Option Switcher */}
       <div className="flex flex-wrap gap-1.5 border-b pb-3">
         {PROJECT_OPTIONS.map((opt) => (
-          <Link key={opt.key} to={`/projects/${workspace.project.id}/${opt.key}?v=${vNum}`}>
-            <Button
-              type="button"
-              size="xs"
-              variant={opt.key === optionKey ? "default" : "outline"}
-            >
-              {opt.label}
-            </Button>
-          </Link>
+          <Button
+            key={opt.key}
+            type="button"
+            size="xs"
+            variant={opt.key === optionKey ? "default" : "outline"}
+            onClick={() => navigate(`/projects/${workspace.project.id}/${opt.key}?v=${vNum}`)}
+          >
+            {opt.label}
+          </Button>
         ))}
       </div>
 
@@ -546,6 +558,35 @@ export function ProjectOptionPage() {
         </Card>
       ) : null}
 
+      {optionKey === "assumptions" ? (
+        <AssumptionsTable
+          scale={workspace.version.scale_metrics}
+          operations={
+            Array.isArray(workspace.version.arch_spec?.operations)
+              ? (workspace.version.arch_spec.operations as OperationSpec[])
+              : []
+          }
+          saving={savingAssumptions}
+          onSave={async (payload) => {
+            setSavingAssumptions(true)
+            setActionError(null)
+            try {
+              const updated = await updateAssumptions(workspace.project.id, {
+                ...payload,
+                base_version_num: vNum,
+              })
+              setWorkspace(updated)
+              setSearchParams({ v: String(updated.version.version_num) })
+              showToast(`Recalculated → v${updated.version.version_num}`)
+            } catch (err) {
+              setActionError(err instanceof Error ? err.message : "Failed to save assumptions")
+            } finally {
+              setSavingAssumptions(false)
+            }
+          }}
+        />
+      ) : null}
+
       {optionKey === "refine" ? (
         <div className="space-y-4">
           <Card>
@@ -661,7 +702,14 @@ export function ProjectOptionPage() {
             <Button
               type="button"
               variant="destructive"
-              onClick={() => blocker.state === "blocked" && blocker.proceed()}
+              onClick={() => {
+                if (workspace) {
+                  setMarkdownDraft(workspace.artifacts.markdown_doc)
+                  setDiscardPending(true)
+                } else if (blocker.state === "blocked") {
+                  blocker.proceed()
+                }
+              }}
             >
               Leave &amp; Discard
             </Button>

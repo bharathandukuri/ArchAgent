@@ -1,9 +1,17 @@
 import { Badge } from "@/components/ui/badge"
-import type { ScaleMetrics } from "@/types/arch"
+import type { ProvenanceKind, ScaleMetrics } from "@/types/arch"
+
+function getProvenance(scale: ScaleMetrics, key: string): ProvenanceKind {
+  const explicit = scale.provenance?.[key]
+  if (explicit) return explicit
+  if (scale.assumed_fields?.includes(key)) return "assumed"
+  if (key === "avg_rps" || key === "peak_rps" || key === "read_write_ratio" || key === "avg_payload_kb" || key === "daily_storage_gb") {
+    return "calculated"
+  }
+  return "given"
+}
 
 export function ScaleSummaryGrid({ scale }: { scale: ScaleMetrics }) {
-  const assumed = new Set(scale.assumed_fields ?? [])
-
   const items: { key: keyof ScaleMetrics; label: string; value: string }[] = [
     { key: "dau", label: "DAU", value: scale.dau.toLocaleString() },
     { key: "avg_rps", label: "Avg RPS", value: `${scale.avg_rps.toLocaleString()} req/s` },
@@ -16,26 +24,38 @@ export function ScaleSummaryGrid({ scale }: { scale: ScaleMetrics }) {
   ]
 
   return (
-    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-      {items.map((item) => {
-        const isAssumed = assumed.has(item.key)
-        return (
-          <div
-            key={item.key}
-            className="flex flex-col justify-between rounded-lg border bg-card p-3"
-          >
-            <div className="flex items-center justify-between gap-1">
-              <span className="text-xs text-muted-foreground">{item.label}</span>
-              {isAssumed ? (
-                <Badge variant="outline" className="text-[10px]">
-                  Assumed
+    <div className="space-y-2">
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+        {items.map((item) => {
+          const prov = getProvenance(scale, String(item.key))
+          return (
+            <div
+              key={item.key}
+              className="flex flex-col justify-between rounded-lg border bg-card p-3"
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-xs text-muted-foreground">{item.label}</span>
+                <Badge
+                  variant={
+                    prov === "assumed"
+                      ? "outline"
+                      : prov === "calculated"
+                        ? "secondary"
+                        : "default"
+                  }
+                  className="text-[10px]"
+                >
+                  {prov}
                 </Badge>
-              ) : null}
+              </div>
+              <span className="mt-1 font-mono text-sm font-semibold">{item.value}</span>
             </div>
-            <span className="mt-1 font-mono text-sm font-semibold">{item.value}</span>
-          </div>
-        )
-      })}
+          )
+        })}
+      </div>
+      {scale.dau_reason ? (
+        <p className="text-xs text-muted-foreground">DAU basis: {scale.dau_reason}</p>
+      ) : null}
     </div>
   )
 }

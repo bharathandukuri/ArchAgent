@@ -48,12 +48,21 @@ async def test_pipeline_generate_5_steps_with_dynamic_enums_and_stream_events(sa
         "intent": "generate",
         "title": sample_spec.title,
         "summary": sample_spec.summary,
-        "missing_numbers": ["retention_years"],
-        "scale_metrics": sample_spec.scale_metrics.model_dump(),
+        "user_scale": {"dau": 1_000_000, "p99_latency_ms": 80, "availability_sla": "99.95%"},
         "clarifying_questions": [],
+    }
+    ops_payload = {
+        "actors": sample_spec.actors,
+        "proposed_dau": 50_000,
+        "proposed_dau_reason": "Regional link service",
+        "proposed_retention_years": 5,
+        "proposed_p99_latency_ms": 100,
+        "proposed_availability_sla": "99.9%",
+        "operations": [op.model_dump() for op in sample_spec.operations],
     }
     responses = [
         _ollama_chat_resp(scope_payload),
+        _ollama_chat_resp(ops_payload),
         _ollama_chat_resp(sample_spec.hld.model_dump()),
         _ollama_chat_resp(sample_spec.erd.model_dump()),
         _ollama_chat_resp(sample_spec.lld.model_dump()),
@@ -74,22 +83,27 @@ async def test_pipeline_generate_5_steps_with_dynamic_enums_and_stream_events(sa
     result = await pipeline.generate("Design a URL shortener for 1M DAU", on_event=on_event)
 
     assert result.spec.title == "URL Shortener"
-    assert len(captured_requests) == 6
+    assert result.spec.scale_metrics.dau == 1_000_000
+    assert result.spec.scale_metrics.provenance["dau"] == "given"
+    assert result.spec.scale_metrics.provenance["avg_rps"] == "calculated"
+    assert len(captured_requests) == 7
     assert all(req["stream"] is True for req in captured_requests)
     assert captured_requests[0]["think"] is False
-    assert captured_requests[2]["think"] is False
+    assert captured_requests[3]["think"] is False
 
-    lld_schema_str = json.dumps(captured_requests[3]["format"])
+    lld_schema_str = json.dumps(captured_requests[4]["format"])
     assert '"shortener_svc"' in lld_schema_str
-    api_schema_str = json.dumps(captured_requests[4]["format"])
+    api_schema_str = json.dumps(captured_requests[5]["format"])
     assert '"short_urls"' in api_schema_str
     assert '"shortener_svc"' in api_schema_str
+    assert '"create_short_url"' in api_schema_str
 
     # Verify structured SSE event fields
     assert any(e["type"] == "stage_start" and e["stage"] == "scope" for e in captured_events)
+    assert any(e["type"] == "stage_start" and e["stage"] == "operations" for e in captured_events)
     assert any(e["type"] == "token" and e["stage"] == "hld" and e["text"] for e in captured_events)
     done_evts = [e for e in captured_events if e["type"] == "stage_done"]
-    assert len(done_evts) == 6
+    assert len(done_evts) == 7
     for evt in captured_events:
         assert "stage" in evt
         assert "attempt" in evt
@@ -110,13 +124,22 @@ async def test_pipeline_retries_on_length_truncation_then_fails(sample_spec):
         "intent": "generate",
         "title": "Test",
         "summary": "Test",
-        "missing_numbers": [],
-        "scale_metrics": sample_spec.scale_metrics.model_dump(),
+        "user_scale": {},
         "clarifying_questions": [],
+    }
+    ops_payload = {
+        "actors": sample_spec.actors,
+        "proposed_dau": 50_000,
+        "proposed_dau_reason": "Chat test",
+        "proposed_retention_years": 3,
+        "proposed_p99_latency_ms": 150,
+        "proposed_availability_sla": "99.9%",
+        "operations": [op.model_dump() for op in sample_spec.operations],
     }
     respx.post("http://localhost:11434/api/chat").mock(
         side_effect=[
             _ollama_chat_resp(scope_payload),
+            _ollama_chat_resp(ops_payload),
             _ollama_chat_resp({}, done_reason="length"),
             _ollama_chat_resp({}, done_reason="length"),
             _ollama_chat_resp({}, done_reason="length"),
@@ -138,9 +161,17 @@ async def test_pipeline_emits_validation_error_and_retry_events_on_failure(sampl
         "intent": "generate",
         "title": sample_spec.title,
         "summary": sample_spec.summary,
-        "missing_numbers": [],
-        "scale_metrics": sample_spec.scale_metrics.model_dump(),
+        "user_scale": {},
         "clarifying_questions": [],
+    }
+    ops_payload = {
+        "actors": sample_spec.actors,
+        "proposed_dau": 50_000,
+        "proposed_dau_reason": "Link service",
+        "proposed_retention_years": 5,
+        "proposed_p99_latency_ms": 100,
+        "proposed_availability_sla": "99.9%",
+        "operations": [op.model_dump() for op in sample_spec.operations],
     }
     bad_hld = sample_spec.hld.model_dump()
     bad_hld["edges"] = []
@@ -148,6 +179,7 @@ async def test_pipeline_emits_validation_error_and_retry_events_on_failure(sampl
     respx.post("http://localhost:11434/api/chat").mock(
         side_effect=[
             _ollama_chat_resp(scope_payload),
+            _ollama_chat_resp(ops_payload),
             _ollama_chat_resp(bad_hld),
             _ollama_chat_resp(sample_spec.hld.model_dump()),
             _ollama_chat_resp(sample_spec.erd.model_dump()),
@@ -182,8 +214,7 @@ async def test_pipeline_rejects_off_topic_prompt(sample_spec):
         "intent": "off_topic",
         "title": "Off topic",
         "summary": "Not a software architecture request",
-        "missing_numbers": [],
-        "scale_metrics": sample_spec.scale_metrics.model_dump(),
+        "user_scale": {},
         "clarifying_questions": ["Please describe a software system to design."],
     }
     route = respx.post("http://localhost:11434/api/chat").mock(

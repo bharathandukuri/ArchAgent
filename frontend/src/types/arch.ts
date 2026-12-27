@@ -1,12 +1,28 @@
+export type ProvenanceKind = "given" | "assumed" | "calculated"
+
+export interface OperationSpec {
+  id: string
+  name: string
+  actor: string
+  kind: "read" | "write"
+  calls_per_user_per_day: number
+  payload_kb: number
+  description?: string
+}
+
 export interface ScaleMetrics {
   dau: number
+  dau_reason?: string
   avg_rps: number
   peak_rps: number
+  peak_multiplier?: number
   read_write_ratio: string
   avg_payload_kb: number
+  daily_storage_gb?: number
   retention_years: number
   p99_latency_ms: number
   availability_sla: string
+  provenance?: Record<string, ProvenanceKind>
   assumed_fields: string[]
 }
 

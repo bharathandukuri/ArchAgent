@@ -196,7 +196,8 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
     await waitFor(() => {
       expect(screen.getByText("High-throughput URL shortening platform.")).toBeInTheDocument()
     })
-    expect(screen.getByText("Assumed")).toBeInTheDocument()
+    expect(screen.getByText("assumed")).toBeInTheDocument()
+    expect(screen.getAllByText("calculated").length).toBeGreaterThan(0)
   })
 
   it("supports search, rename, delete with confirmation, and toasts on /", async () => {
@@ -320,6 +321,18 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
           { status: 200, headers: { "Content-Type": "text/event-stream" } }
         )
       }
+      if (url.endsWith("/assumptions")) {
+        return new Response(
+          JSON.stringify({
+            ...v2Workspace,
+            version: {
+              ...v2Workspace.version,
+              version_num: 3,
+              scale_metrics: { ...v2Workspace.version.scale_metrics, dau: 2000000 },
+            },
+          })
+        )
+      }
       throw new Error(`Unexpected fetch: ${url}`)
     })
     vi.stubGlobal("fetch", fetchMock)
@@ -357,6 +370,17 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
 
     await waitFor(() => {
       expect(screen.getByLabelText(/Refinement query/i)).toBeInTheDocument()
+    })
+
+    // Assumptions view recalculates without LLM call
+    await user.click(screen.getByRole("button", { name: "Assumptions" }))
+    expect(await screen.findByText(/Traffic Assumptions & Derived Numbers/i)).toBeInTheDocument()
+    const dauInput = screen.getByLabelText(/DAU/i)
+    await user.clear(dauInput)
+    await user.type(dauInput, "2000000")
+    await user.click(screen.getByRole("button", { name: /Recalculate & Save Version/i }))
+    await waitFor(() => {
+      expect(screen.getByText("Recalculated → v3")).toBeInTheDocument()
     })
   })
 })

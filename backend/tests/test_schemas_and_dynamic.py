@@ -61,10 +61,12 @@ def test_build_lld_json_schema_deduplicates_and_rejects_empty():
 def test_build_api_json_schema_injects_node_and_table_enums():
     node_ids = ["gateway", "orders_svc"]
     table_names = ["orders", "order_items"]
-    schema = build_api_json_schema(node_ids, table_names)
+    op_ids = ["create_order", "get_order"]
+    schema = build_api_json_schema(node_ids, table_names, operation_ids=op_ids)
 
     assert _find_enum_values(schema, "service_id") == node_ids
     assert _find_enum_values(schema, "tables_touched") == table_names
+    assert _find_enum_values(schema, "operation_ids") == op_ids
 
     payload = {
         "base_path": "/api/v1",

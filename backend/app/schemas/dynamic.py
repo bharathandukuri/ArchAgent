@@ -44,8 +44,12 @@ def build_lld_json_schema(node_ids: list[str]) -> dict[str, Any]:
     return schema
 
 
-def build_api_json_schema(node_ids: list[str], table_names: list[str]) -> dict[str, Any]:
-    """Build APISpec JSON schema constraining service_id and tables_touched to valid enums."""
+def build_api_json_schema(
+    node_ids: list[str],
+    table_names: list[str],
+    operation_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build APISpec JSON schema constraining service_id, tables_touched, and operation_ids."""
     unique_nodes = _dedupe_preserve_order(node_ids)
     if not unique_nodes:
         raise ValueError("node_ids must be a non-empty list")
@@ -57,4 +61,8 @@ def build_api_json_schema(node_ids: list[str], table_names: list[str]) -> dict[s
     schema = copy.deepcopy(APISpec.model_json_schema())
     _inject_enum(schema, "service_id", unique_nodes)
     _inject_enum(schema, "tables_touched", unique_tables, is_array=True)
+    if operation_ids:
+        unique_ops = _dedupe_preserve_order(operation_ids)
+        if unique_ops:
+            _inject_enum(schema, "operation_ids", unique_ops, is_array=True)
     return schema

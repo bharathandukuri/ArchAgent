@@ -223,11 +223,14 @@ def apply_mutations(spec: ArchitectureSpec, batch: MutationBatch) -> Architectur
         elif isinstance(op, UpdateScaleOp):
             scale_data = updated.scale_metrics.model_dump()
             assumed = set(scale_data.get("assumed_fields", []))
+            provenance = dict(scale_data.get("provenance", {}))
             updates = op.model_dump(exclude={"op"}, exclude_none=True)
             for field, val in updates.items():
                 scale_data[field] = val
                 assumed.discard(field)
+                provenance[field] = "given"
             scale_data["assumed_fields"] = sorted(assumed)
+            scale_data["provenance"] = provenance
             updated.scale_metrics = updated.scale_metrics.model_validate(scale_data)
 
     return updated

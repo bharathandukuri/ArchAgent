@@ -194,6 +194,11 @@ def test_validate_rejects_dangling_sequence_and_api_references(sample_spec: Arch
     with pytest.raises(SpecValidationError, match="ghost_table"):
         validate_architecture_spec(bad_api_tbl)
 
+    unmapped_ops = copy.deepcopy(sample_spec)
+    unmapped_ops.api.endpoints[1].operation_ids = ["resolve_short_url"]
+    with pytest.raises(SpecValidationError, match="unmapped operations"):
+        validate_architecture_spec(unmapped_ops)
+
 
 def test_validate_rejects_excess_sequence_flows_empty_steps_and_bad_fk_source_col(sample_spec):
     too_many_flows = copy.deepcopy(sample_spec)
