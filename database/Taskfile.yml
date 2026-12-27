@@ -32,6 +32,11 @@ tasks:
     cmds:
       - "{{.COMPOSE_CMD}} down -v"
 
+  clean:
+    desc: Clear all projects and spec versions from the local dev database
+    cmds:
+      - '{{.COMPOSE_CMD}} exec -T postgres psql -U $POSTGRES_USER -d $POSTGRES_DB -c "TRUNCATE TABLE spec_versions, projects CASCADE;"'
+
   status:
     desc: Show PostgreSQL container status
     cmds:

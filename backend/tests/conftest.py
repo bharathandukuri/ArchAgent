@@ -1,5 +1,7 @@
 import pytest
+import asyncpg
 
+from app.config import Settings
 from app.schemas.spec import (
     APISpec,
     ArchitectureSpec,
@@ -267,3 +269,34 @@ def sample_spec(
         tradeoffs=["Cache-aside Redis reduces Postgres read QPS by 95%"],
         risks=["Hot-key traffic spikes on viral links"],
     )
+
+
+@pytest.fixture
+async def test_settings():
+    """Provision and clean up an isolated archagent_test database so dev data stays clean."""
+    admin_conn = await asyncpg.connect("postgresql://archagent:archagent@localhost:5432/postgres")
+    try:
+        exists = await admin_conn.fetchval(
+            "SELECT 1 FROM pg_database WHERE datname = 'archagent_test'"
+        )
+        if not exists:
+            await admin_conn.execute('CREATE DATABASE "archagent_test"')
+    finally:
+        await admin_conn.close()
+
+    yield Settings(
+        database_url="postgresql+asyncpg://archagent:archagent@localhost:5432/archagent_test",
+        ollama_base_url="http://localhost:11434",
+        ollama_model="qwen3:4b",
+    )
+
+    test_conn = await asyncpg.connect("postgresql://archagent:archagent@localhost:5432/archagent_test")
+    try:
+        await test_conn.execute(
+            "DO $$ BEGIN "
+            "IF to_regclass('public.projects') IS NOT NULL THEN "
+            "TRUNCATE TABLE spec_versions, projects CASCADE; "
+            "END IF; END $$;"
+        )
+    finally:
+        await test_conn.close()

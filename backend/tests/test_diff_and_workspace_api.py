@@ -6,7 +6,6 @@ import pytest
 import respx
 
 from app.compilers import compile_all
-from app.config import Settings
 from app.main import create_app
 from app.schemas.diff import compute_spec_diff
 from app.schemas.spec import HLDEdge, HLDNode
@@ -60,13 +59,8 @@ def test_compute_spec_diff_and_hld_highlighting(sample_spec):
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_proposal_accept_direct_edit_diff_and_restore(sample_spec):
-    settings = Settings(
-        database_url="postgresql+asyncpg://archagent:archagent@localhost:5432/archagent",
-        ollama_base_url="http://localhost:11434",
-        ollama_model="qwen3:4b",
-    )
-    app = create_app(settings)
+async def test_proposal_accept_direct_edit_diff_and_restore(test_settings, sample_spec):
+    app = create_app(test_settings)
 
     scope_payload = {
         "intent": "generate",
