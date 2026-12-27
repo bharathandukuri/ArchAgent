@@ -110,6 +110,13 @@ class RefineResponsePayload(BaseModel):
     mutations: MutationBatch | None = None
 
 
+class ScalePlanPayload(BaseModel):
+    bottleneck: str
+    added_or_changed: list[str] = Field(min_length=1)
+    summary: str
+    mutations: MutationBatch
+
+
 def apply_mutations(spec: ArchitectureSpec, batch: MutationBatch) -> ArchitectureSpec:
     """Apply named entity mutations atomically on a copy of ArchitectureSpec."""
     updated = copy.deepcopy(spec)

@@ -34,7 +34,7 @@ import {
 import { Textarea } from "@/components/ui/textarea"
 import { useProjectWorkspace } from "@/hooks/useProjectWorkspace"
 import { useStreamLogs } from "@/hooks/useStreamLogs"
-import { refineProjectStream, repairMermaid, updateAssumptions } from "@/lib/api"
+import { planProjectScaleStream, refineProjectStream, repairMermaid, updateAssumptions } from "@/lib/api"
 import { downloadTextFile, PROJECT_OPTIONS, type ProjectOptionKey } from "@/lib/presets"
 import type { OperationSpec } from "@/types/arch"
 
@@ -62,6 +62,11 @@ export function ProjectOptionPage() {
 
   const [refineQuery, setRefineQuery] = React.useState("")
   const [refining, setRefining] = React.useState(false)
+  const [customScaleDau, setCustomScaleDau] = React.useState("")
+  const [scaleExplanation, setScaleExplanation] = React.useState<{
+    bottleneck: string
+    addedOrChanged: string[]
+  } | null>(null)
   const [savingAssumptions, setSavingAssumptions] = React.useState(false)
   const [lastAnswer, setLastAnswer] = React.useState<{ text: string; mutated: boolean } | null>(null)
   const { stages, applyEvent, clear: clearLogs } = useStreamLogs()
@@ -178,12 +183,51 @@ export function ProjectOptionPage() {
         setSearchParams({ v: String(res.version.version_num) })
         showToast(`Created version v${res.version.version_num}`)
       }
+      setScaleExplanation(null)
       setRefineQuery("")
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         setActionError("Refinement cancelled.")
       } else {
         setActionError(err instanceof Error ? err.message : "Refinement failed")
+      }
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null
+      }
+      setRefining(false)
+    }
+  }
+
+  const handlePlanScale = async (opts: { multiplier?: number; target_dau?: number }) => {
+    if (!workspace || refining) return
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+
+    setRefining(true)
+    setActionError(null)
+    clearLogs()
+    try {
+      const res = await planProjectScaleStream(
+        workspace.project.id,
+        {
+          ...opts,
+          base_version_num: workspace.version.version_num,
+        },
+        (evt) => applyEvent(evt),
+        controller.signal
+      )
+      setWorkspace(res)
+      setSearchParams({ v: String(res.version.version_num) })
+      setLastAnswer({ text: res.answer, mutated: true })
+      setScaleExplanation({ bottleneck: res.bottleneck, addedOrChanged: res.added_or_changed })
+      showToast(`Scale plan created → v${res.version.version_num}`)
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setActionError("Scale plan cancelled.")
+      } else {
+        setActionError(err instanceof Error ? err.message : "Scale plan failed")
       }
     } finally {
       if (abortRef.current === controller) {
@@ -608,6 +652,61 @@ export function ProjectOptionPage() {
                   {refining ? "Applying..." : "Apply / Ask"}
                 </Button>
               </form>
+
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/20 p-3">
+                <span className="text-xs font-medium">Plan for Scale:</span>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={refining}
+                  onClick={() => void handlePlanScale({ multiplier: 10 })}
+                >
+                  10x
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={refining}
+                  onClick={() => void handlePlanScale({ multiplier: 100 })}
+                >
+                  100x
+                </Button>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={1}
+                    aria-label="Custom target DAU"
+                    placeholder="Custom DAU"
+                    value={customScaleDau}
+                    onChange={(e) => setCustomScaleDau(e.target.value)}
+                    className="h-7 w-28 rounded-md border bg-background px-2 text-xs"
+                  />
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="secondary"
+                    disabled={refining || !Number(customScaleDau)}
+                    onClick={() =>
+                      void handlePlanScale({ target_dau: Math.max(1, Number(customScaleDau)) })
+                    }
+                  >
+                    Scale to DAU
+                  </Button>
+                </div>
+              </div>
+
+              {scaleExplanation ? (
+                <div className="space-y-2 rounded-md border bg-muted/40 p-3 text-xs">
+                  <div className="font-semibold">Bottleneck: {scaleExplanation.bottleneck}</div>
+                  <ul className="list-disc space-y-1 pl-4 text-muted-foreground">
+                    {scaleExplanation.addedOrChanged.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
 
               {lastAnswer ? (
                 <div className="space-y-1.5 rounded-md border bg-muted/40 p-3 text-xs">

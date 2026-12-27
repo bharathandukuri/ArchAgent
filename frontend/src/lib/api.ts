@@ -5,6 +5,7 @@ import type {
   ProjectWorkspaceResponse,
   RefineResponse,
   ScaleMetrics,
+  ScalePlanResponse,
   StreamEvent,
 } from "@/types/arch"
 
@@ -161,6 +162,26 @@ export async function refineProjectStream(
     signal,
   })
   return consumeSseStream<RefineResponse>(res, onEvent)
+}
+
+export async function planProjectScaleStream(
+  projectId: string,
+  payload: {
+    multiplier?: number
+    target_dau?: number
+    base_version_num?: number
+    model?: string | null
+  },
+  onEvent: (event: StreamEvent<ScalePlanResponse>) => void,
+  signal?: AbortSignal
+): Promise<ScalePlanResponse> {
+  const res = await fetch(`/api/projects/${projectId}/plan-scale/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  })
+  return consumeSseStream<ScalePlanResponse>(res, onEvent)
 }
 
 export async function updateAssumptions(

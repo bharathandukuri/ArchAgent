@@ -50,6 +50,7 @@ def test_apply_mutations_upsert_node_and_add_edge(sample_spec):
                     technology="Kafka",
                     layer="async",
                     responsibilities=["Buffer click events"],
+                    justification="Buffers 6,000 peak RPS click events asynchronously.",
                 )
             ),
             AddEdgeOp(

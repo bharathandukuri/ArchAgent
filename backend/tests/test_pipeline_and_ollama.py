@@ -310,3 +310,58 @@ async def test_ollama_client_raises_unavailable_on_connect_error_and_timeout():
 
     with pytest.raises(OllamaUnavailableError, match="timed out"):
         await pipeline.repair_mermaid("graph TD", "err")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_pipeline_plan_for_scale_computes_target_and_explains_bottleneck(sample_spec):
+    settings = Settings(ollama_base_url="http://localhost:11434", ollama_model="qwen3:4b")
+    client = OllamaClient(settings)
+    pipeline = ArchPipeline(client=client, settings=settings)
+
+    respx.post("http://localhost:11434/api/chat").mock(
+        return_value=_ollama_chat_resp(
+            {
+                "bottleneck": "Single primary Postgres hits read saturation at 15,000+ avg RPS.",
+                "added_or_changed": ["Added postgres_replica for read scaling above 10,000 RPS"],
+                "summary": "Added a read replica to absorb 10x read traffic.",
+                "mutations": {
+                    "change_summary": "Scale to 10x with read replica",
+                    "operations": [
+                        {
+                            "op": "upsert_node",
+                            "node": {
+                                "id": "postgres_replica",
+                                "label": "Postgres Read Replica",
+                                "kind": "database",
+                                "technology": "PostgreSQL 16",
+                                "layer": "data",
+                                "responsibilities": ["Serve read queries"],
+                                "justification": "Required for 15,000+ avg RPS at 10x DAU.",
+                            },
+                        },
+                        {
+                            "op": "add_edge",
+                            "edge": {
+                                "source": "shortener_svc",
+                                "target": "postgres_replica",
+                                "protocol": "TCP",
+                                "label": "Read queries",
+                                "async_flow": False,
+                            },
+                        },
+                    ],
+                },
+            }
+        )
+    )
+
+    res = await pipeline.plan_for_scale(
+        sample_spec,
+        target_dau=sample_spec.scale_metrics.dau * 10,
+        label="10x",
+    )
+    assert res.spec.scale_metrics.dau == 10_000_000
+    assert "postgres_replica" in [n.id for n in res.spec.hld.nodes]
+    assert "15,000+" in res.bottleneck
+    assert len(res.added_or_changed) == 1

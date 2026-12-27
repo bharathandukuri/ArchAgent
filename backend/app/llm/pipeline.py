@@ -10,8 +10,16 @@ from pydantic import BaseModel, ValidationError
 from app.config import Settings
 from app.llm.ollama_client import OllamaClient
 from app.schemas.dynamic import build_api_json_schema, build_lld_json_schema
-from app.schemas.mutations import MutationError, RefineResponsePayload, apply_mutations
-from app.schemas.sizing import build_initial_scale_metrics, compute_scale_from_operations
+from app.schemas.mutations import (
+    MutationError,
+    RefineResponsePayload,
+    ScalePlanPayload,
+    apply_mutations,
+)
+from app.schemas.sizing import (
+    build_initial_scale_metrics,
+    recalculate_spec_assumptions,
+)
 from app.schemas.spec import (
     APISpec,
     ArchitectureSpec,
@@ -51,6 +59,15 @@ class RefineResult:
     answer: str
     spec: ArchitectureSpec
     change_summary: str | None = None
+
+
+@dataclass
+class ScalePlanResult:
+    spec: ArchitectureSpec
+    bottleneck: str
+    added_or_changed: list[str]
+    answer: str
+    change_summary: str
 
 
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -243,8 +260,10 @@ class ArchPipeline:
             start_message="Designing simplest High-Level Architecture that meets current numbers...",
             system_prompt=(
                 "Design the SIMPLEST High-Level Architecture (HLD) that meets the current scale numbers. "
-                "Include between 3 and 15 nodes across layers (edge, compute, async, data, external). "
-                "Only add a cache, message queue, or replica if justified by the RPS/latency/SLA numbers, and state which number justifies it in node.justification. "
+                "Start with a single API/app service and primary database when avg_rps < 50 and no strict async/latency target requires splitting. "
+                "Include between 2 and 15 nodes across layers (edge, compute, async, data, external). "
+                "Only add a cache, queue, or read replica if justified by a specific number (e.g., peak_rps, p99_latency_ms, daily_storage_gb), "
+                "and ALWAYS state that exact number in node.justification. "
                 "Every node MUST have at least one edge (no orphans), and every edge source/target must match a node id."
             ),
             user_prompt=(
@@ -407,10 +426,63 @@ class ArchPipeline:
                 "You are a software architect assisting with an existing ArchitectureSpec. "
                 "If the user asks a question, critique, or explanation without changing the design, set mode='qa' and provide 'answer' with mutations=null. "
                 "If the user requests a change (adding services, tables, endpoints, or changing scale numbers), set mode='modify' and emit named entity operations in 'mutations' (upsert_node, remove_node, add_edge, remove_edge, upsert_table, remove_table, upsert_endpoint, remove_endpoint, upsert_sequence_flow, remove_sequence_flow, update_scale). "
+                "Every cache, queue, or replica node MUST include a numeric justification in node.justification. "
                 "Ensure all referenced node IDs, table names, and operation_ids remain consistent and no orphan nodes remain."
             ),
             user_prompt=f"Current ArchitectureSpec:\n{spec_json}\n\nUser Query:\n{query}",
             json_schema=RefineResponsePayload.model_json_schema(),
+            validator=_validate_and_apply,
+            on_event=on_event,
+        )
+
+    async def plan_for_scale(
+        self,
+        current_spec: ArchitectureSpec,
+        *,
+        target_dau: int,
+        label: str,
+        model: str | None = None,
+        on_event: EventCallback | None = None,
+    ) -> ScalePlanResult:
+        target_model = model or self.settings.ollama_model
+        scaled_spec = recalculate_spec_assumptions(current_spec, dau=target_dau)
+        old_s = current_spec.scale_metrics
+        new_s = scaled_spec.scale_metrics
+        spec_json = json.dumps(scaled_spec.model_dump())
+
+        def _validate_and_apply(d: dict[str, Any]) -> ScalePlanResult:
+            payload = ScalePlanPayload.model_validate(d)
+            updated = apply_mutations(scaled_spec, payload.mutations)
+            # Keep computed scale numbers from target_dau authoritative
+            updated.scale_metrics = new_s
+            validate_architecture_spec(updated)
+            return ScalePlanResult(
+                spec=updated,
+                bottleneck=payload.bottleneck,
+                added_or_changed=payload.added_or_changed,
+                answer=payload.summary,
+                change_summary=payload.mutations.change_summary or f"Scale plan ({label})",
+            )
+
+        return await self._run_step(
+            step_name="scale_plan",
+            model=target_model,
+            think=False,
+            start_message=f"Planning architecture for {label} ({target_dau:,} DAU, {new_s.peak_rps:,.1f} peak RPS)...",
+            system_prompt=(
+                "You are a principal software architect scaling an existing ArchitectureSpec to a higher target DAU. "
+                "Identify the primary bottleneck at the new RPS/storage numbers, explain what components/indexes/caches/queues/replicas you add and why, "
+                "and emit named entity mutations in 'mutations' to update the architecture. "
+                "Every cache, queue, or replica MUST include a concrete number in node.justification. "
+                "Do NOT emit update_scale (the target scale metrics are already computed)."
+            ),
+            user_prompt=(
+                f"Scale Target: {label}\n"
+                f"Before: DAU={old_s.dau:,}, avg_rps={old_s.avg_rps}, peak_rps={old_s.peak_rps}, daily_storage_gb={old_s.daily_storage_gb}\n"
+                f"After: DAU={new_s.dau:,}, avg_rps={new_s.avg_rps}, peak_rps={new_s.peak_rps}, daily_storage_gb={new_s.daily_storage_gb}\n\n"
+                f"Current ArchitectureSpec:\n{spec_json}"
+            ),
+            json_schema=ScalePlanPayload.model_json_schema(),
             validator=_validate_and_apply,
             on_event=on_event,
         )

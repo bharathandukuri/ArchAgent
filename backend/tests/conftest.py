@@ -128,6 +128,7 @@ def sample_hld() -> HLDSpec:
                 technology="Redis 7",
                 layer="data",
                 responsibilities=["Hot URL lookup cache"],
+                justification="Peak 6,000 RPS and 100:1 read/write ratio require caching to keep p99 < 80ms.",
             ),
             HLDNode(
                 id="postgres_db",

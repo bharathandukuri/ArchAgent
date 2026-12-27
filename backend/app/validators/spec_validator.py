@@ -1,3 +1,4 @@
+import re
 from typing import Any
 
 from app.schemas.spec import APISpec, ArchitectureSpec, ERDSpec, HLDSpec, LLDSpec
@@ -44,6 +45,17 @@ def validate_hld(hld: HLDSpec) -> set[str]:
     for node in hld.nodes:
         if node.id in node_ids:
             raise SpecValidationError(f"Found duplicate HLD node id: {node.id}")
+        needs_justification = (
+            node.kind in ("cache", "queue")
+            or "replica" in node.id.lower()
+            or "replica" in node.label.lower()
+        )
+        if needs_justification:
+            just = node.justification.strip()
+            if not just or not re.search(r"\d", just):
+                raise SpecValidationError(
+                    f"Component '{node.id}' ({node.kind}) must state which number justifies it in justification"
+                )
         node_ids.add(node.id)
 
     connected: set[str] = set()

@@ -304,7 +304,7 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
           })
         )
       }
-      if (url === `/api/projects/${MOCK_PROJECT.id}/versions/2`) {
+      if (url === `/api/projects/${MOCK_PROJECT.id}/versions/2` || url === `/api/projects/${MOCK_PROJECT.id}/versions/3` || url === `/api/projects/${MOCK_PROJECT.id}/versions/4`) {
         return new Response(JSON.stringify(v2Workspace))
       }
       if (url === "/api/mermaid/repair") {
@@ -317,6 +317,30 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
             { type: "stage_start", stage: "refine", attempt: 1, timestamp: ts, message: "Evaluating..." },
             { type: "stage_done", stage: "refine", attempt: 1, timestamp: ts, duration_ms: 150, prompt_tokens: 30, output_tokens: 10 },
             { type: "complete", stage: "refine", attempt: 1, timestamp: ts, data: refineResp },
+          ]),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } }
+        )
+      }
+      if (url.endsWith("/plan-scale/stream")) {
+        const ts = "2026-12-27T04:07:00Z"
+        return new Response(
+          makeSseStream([
+            { type: "stage_start", stage: "scale_plan", attempt: 1, timestamp: ts, message: "Planning 10x..." },
+            { type: "stage_done", stage: "scale_plan", attempt: 1, timestamp: ts, duration_ms: 150, prompt_tokens: 40, output_tokens: 20 },
+            {
+              type: "complete",
+              stage: "scale_plan",
+              attempt: 1,
+              timestamp: ts,
+              data: {
+                ...v2Workspace,
+                mutated: true,
+                answer: "Added read replica for 10x reads.",
+                bottleneck: "Primary DB saturated at 15,000 RPS",
+                added_or_changed: ["Added postgres_replica for 15,000 RPS read traffic"],
+                version: { ...v2Workspace.version, version_num: 4, change_summary: "10x scale" },
+              },
+            },
           ]),
           { status: 200, headers: { "Content-Type": "text/event-stream" } }
         )
@@ -381,6 +405,14 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
     await user.click(screen.getByRole("button", { name: /Recalculate & Save Version/i }))
     await waitFor(() => {
       expect(screen.getByText("Recalculated → v3")).toBeInTheDocument()
+    })
+
+    // Plan for Scale (10x) on Refine view
+    await user.click(screen.getByRole("button", { name: "Refine" }))
+    const tenXBtn = await screen.findByRole("button", { name: "10x" })
+    await user.click(tenXBtn)
+    await waitFor(() => {
+      expect(screen.getByText(/Bottleneck: Primary DB saturated at 15,000 RPS/i)).toBeInTheDocument()
     })
   })
 })

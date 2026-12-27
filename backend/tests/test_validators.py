@@ -229,3 +229,29 @@ def test_validate_rejects_excess_sequence_flows_empty_steps_and_bad_fk_source_co
     no_cols.erd.tables[0].columns = []
     with pytest.raises(SpecValidationError, match="no columns"):
         validate_architecture_spec(no_cols)
+
+
+def test_validate_rejects_cache_queue_replica_without_numeric_justification(sample_spec):
+    no_just = copy.deepcopy(sample_spec)
+    redis = next(n for n in no_just.hld.nodes if n.id == "redis_cache")
+    redis.justification = "Makes reads faster"
+    with pytest.raises(SpecValidationError, match="number justifies"):
+        validate_architecture_spec(no_just)
+
+    replica = copy.deepcopy(sample_spec)
+    replica.hld.nodes.append(
+        HLDNode(
+            id="postgres_replica",
+            label="Postgres Read Replica",
+            kind="database",
+            technology="PostgreSQL 16",
+            layer="data",
+            responsibilities=["Serve reads"],
+            justification="",
+        )
+    )
+    replica.hld.edges.append(
+        HLDEdge(source="shortener_svc", target="postgres_replica", protocol="TCP", label="Read")
+    )
+    with pytest.raises(SpecValidationError, match="number justifies"):
+        validate_architecture_spec(replica)

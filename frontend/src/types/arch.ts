@@ -84,6 +84,11 @@ export interface RefineResponse extends ProjectWorkspaceResponse {
   answer: string
 }
 
+export interface ScalePlanResponse extends RefineResponse {
+  bottleneck: string
+  added_or_changed: string[]
+}
+
 export interface HealthStatus {
   status: string
   db: string

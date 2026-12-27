@@ -108,6 +108,13 @@ def compile_markdown_doc(spec: ArchitectureSpec, artifacts: CompiledArtifacts) -
         ]
     )
 
+    justified_nodes = [n for n in spec.hld.nodes if n.justification]
+    if justified_nodes:
+        sections.extend(["### Component Sizing Justifications", ""])
+        for n in justified_nodes:
+            sections.append(f"- **`{n.id}` ({n.label})**: {n.justification}")
+        sections.append("")
+
     sections.extend(["## Component Interactions (LLD)", ""])
     for seq in artifacts.sequence_diagrams:
         sections.extend(

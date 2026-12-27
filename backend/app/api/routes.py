@@ -49,6 +49,13 @@ class RefineRequest(BaseModel):
     model: str | None = None
 
 
+class ScalePlanRequest(BaseModel):
+    multiplier: int | None = Field(default=None, ge=2, le=1000)
+    target_dau: int | None = Field(default=None, ge=1)
+    base_version_num: int | None = None
+    model: str | None = None
+
+
 class MermaidRepairRequest(BaseModel):
     code: str = Field(min_length=1)
     error: str = Field(min_length=1)
@@ -108,6 +115,11 @@ class RefineResponse(BaseModel):
     version: SpecVersionOut
     versions: list[SpecVersionSummaryOut]
     artifacts: CompiledArtifacts
+
+
+class ScalePlanResponse(RefineResponse):
+    bottleneck: str
+    added_or_changed: list[str]
 
 
 def _get_pipeline(request: Request) -> ArchPipeline:
@@ -513,6 +525,177 @@ async def refine_project_stream(
                 make_stream_event(
                     "error",
                     stage="refine",
+                    attempt=1,
+                    message=str(exc),
+                )
+            )
+        finally:
+            await queue.put(None)
+
+    return _sse_stream_with_disconnect(request, queue, worker())
+
+
+@router.post("/projects/{project_id}/plan-scale", response_model=ScalePlanResponse)
+async def plan_project_scale(
+    project_id: uuid.UUID,
+    body: ScalePlanRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> ScalePlanResponse:
+    if body.multiplier is None and body.target_dau is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Provide either 'multiplier' (e.g. 10 or 100) or 'target_dau'.",
+        )
+
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None or not project.versions:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    base_version = (
+        next((v for v in project.versions if v.version_num == body.base_version_num), None)
+        if body.base_version_num is not None
+        else project.versions[-1]
+    )
+    if base_version is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Base version not found")
+
+    current_spec = ArchitectureSpec.model_validate(base_version.arch_spec)
+    target_dau = (
+        body.target_dau
+        if body.target_dau is not None
+        else current_spec.scale_metrics.dau * int(body.multiplier or 10)
+    )
+    label = f"{body.multiplier}x" if body.multiplier is not None else f"{target_dau:,} DAU"
+
+    pipeline = _get_pipeline(request)
+    try:
+        res = await pipeline.plan_for_scale(
+            current_spec,
+            target_dau=target_dau,
+            label=label,
+            model=body.model,
+        )
+    except OllamaUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except PipelineError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+    new_version = await repo.add_version(
+        project=project,
+        parent_version=base_version,
+        user_prompt=f"Plan for scale: {label}",
+        spec=res.spec,
+        change_summary=res.change_summary,
+    )
+    reloaded = await repo.get_project(project_id)
+    assert reloaded is not None
+    workspace = _build_workspace_response(reloaded, new_version)
+    return ScalePlanResponse(
+        mutated=True,
+        answer=res.answer,
+        bottleneck=res.bottleneck,
+        added_or_changed=res.added_or_changed,
+        project=workspace.project,
+        version=workspace.version,
+        versions=workspace.versions,
+        artifacts=workspace.artifacts,
+    )
+
+
+@router.post("/projects/{project_id}/plan-scale/stream")
+async def plan_project_scale_stream(
+    project_id: uuid.UUID,
+    body: ScalePlanRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> StreamingResponse:
+    if body.multiplier is None and body.target_dau is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Provide either 'multiplier' (e.g. 10 or 100) or 'target_dau'.",
+        )
+
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None or not project.versions:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    base_version = (
+        next((v for v in project.versions if v.version_num == body.base_version_num), None)
+        if body.base_version_num is not None
+        else project.versions[-1]
+    )
+    if base_version is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Base version not found")
+
+    base_version_id = base_version.id
+    current_spec = ArchitectureSpec.model_validate(base_version.arch_spec)
+    target_dau = (
+        body.target_dau
+        if body.target_dau is not None
+        else current_spec.scale_metrics.dau * int(body.multiplier or 10)
+    )
+    label = f"{body.multiplier}x" if body.multiplier is not None else f"{target_dau:,} DAU"
+
+    pipeline = _get_pipeline(request)
+    session_factory = request.app.state.session_factory
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def on_event(event: dict[str, Any]) -> None:
+        await queue.put(f"data: {json.dumps(event)}\n\n")
+
+    async def worker() -> None:
+        try:
+            res = await pipeline.plan_for_scale(
+                current_spec,
+                target_dau=target_dau,
+                label=label,
+                model=body.model,
+                on_event=on_event,
+            )
+            async with session_factory() as worker_session:
+                worker_repo = ProjectRepository(worker_session)
+                loaded_project = await worker_repo.get_project(project_id)
+                assert loaded_project is not None
+                parent_v = next(v for v in loaded_project.versions if v.id == base_version_id)
+                new_version = await worker_repo.add_version(
+                    project=loaded_project,
+                    parent_version=parent_v,
+                    user_prompt=f"Plan for scale: {label}",
+                    spec=res.spec,
+                    change_summary=res.change_summary,
+                )
+                loaded_project = await worker_repo.get_project(project_id)
+                assert loaded_project is not None
+                workspace = _build_workspace_response(loaded_project, new_version)
+
+            payload = ScalePlanResponse(
+                mutated=True,
+                answer=res.answer,
+                bottleneck=res.bottleneck,
+                added_or_changed=res.added_or_changed,
+                project=workspace.project,
+                version=workspace.version,
+                versions=workspace.versions,
+                artifacts=workspace.artifacts,
+            )
+            await on_event(
+                make_stream_event(
+                    "complete",
+                    stage="scale_plan",
+                    attempt=1,
+                    data=payload.model_dump(mode="json"),
+                )
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await on_event(
+                make_stream_event(
+                    "error",
+                    stage="scale_plan",
                     attempt=1,
                     message=str(exc),
                 )

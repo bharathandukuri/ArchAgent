@@ -102,7 +102,42 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
                     },
                 }
             ),
-            # 7. generate error (off_topic)
+            # 7. plan-scale (100x)
+            _ollama_chat_resp(
+                {
+                    "bottleneck": "Primary DB saturated at 100x traffic.",
+                    "added_or_changed": ["Added kafka_queue for async writes at 150,000 RPS"],
+                    "summary": "Added Kafka buffer for 100x scale.",
+                    "mutations": {
+                        "change_summary": "Scale plan 100x",
+                        "operations": [
+                            {
+                                "op": "upsert_node",
+                                "node": {
+                                    "id": "kafka_queue",
+                                    "label": "Kafka Queue",
+                                    "kind": "queue",
+                                    "technology": "Kafka",
+                                    "layer": "async",
+                                    "responsibilities": ["Buffer analytics writes"],
+                                    "justification": "Buffers 100x peak RPS of 600,000.",
+                                },
+                            },
+                            {
+                                "op": "add_edge",
+                                "edge": {
+                                    "source": "shortener_svc",
+                                    "target": "kafka_queue",
+                                    "protocol": "Kafka",
+                                    "label": "Publish events",
+                                    "async_flow": True,
+                                },
+                            },
+                        ],
+                    },
+                }
+            ),
+            # 8. generate error (off_topic)
             _ollama_chat_resp(
                 {
                     "intent": "off_topic",
@@ -243,6 +278,17 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
             assert assump.json()["version"]["scale_metrics"]["dau"] == 2_000_000
             assert assump.json()["version"]["scale_metrics"]["provenance"]["dau"] == "given"
             assert assump.json()["version"]["scale_metrics"]["provenance"]["avg_rps"] == "calculated"
+
+            # Plan for scale (100x) via REST creates v4 in same project
+            scaled = await client.post(
+                f"/api/projects/{project_id}/plan-scale",
+                json={"multiplier": 100, "base_version_num": 1},
+            )
+            assert scaled.status_code == 200, scaled.text
+            assert scaled.json()["version"]["version_num"] == 4
+            assert scaled.json()["project"]["id"] == project_id
+            assert "Primary DB saturated" in scaled.json()["bottleneck"]
+            assert scaled.json()["version"]["scale_metrics"]["dau"] == 100_000_000
 
             # Off-topic returns 422
             bad_gen = await client.post(
