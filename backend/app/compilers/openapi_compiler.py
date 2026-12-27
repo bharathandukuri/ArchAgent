@@ -27,14 +27,44 @@ def _extract_path_params(full_path: str) -> list[str]:
     return params
 
 
+def normalize_api_path(base_path: str, path: str) -> tuple[str, str]:
+    """Normalize base_path and endpoint path so base_path appears at most once."""
+    clean_base = re.sub(r"/+", "/", (base_path or "").strip())
+    if clean_base and not clean_base.startswith("/"):
+        clean_base = f"/{clean_base}"
+    clean_base = clean_base.rstrip("/")
+    # Collapse accidental repetition inside base_path itself (e.g. /api/v1/api/v1)
+    if clean_base:
+        parts = [p for p in clean_base.split("/") if p]
+        half = len(parts) // 2
+        if half >= 1 and len(parts) % 2 == 0 and parts[:half] == parts[half:]:
+            clean_base = "/" + "/".join(parts[:half])
+
+    clean_rel = re.sub(r"/+", "/", (path or "/").strip())
+    if not clean_rel.startswith("/"):
+        clean_rel = f"/{clean_rel}"
+
+    while clean_base and (clean_rel == clean_base or clean_rel.startswith(f"{clean_base}/")):
+        clean_rel = clean_rel[len(clean_base) :] or "/"
+        if not clean_rel.startswith("/"):
+            clean_rel = f"/{clean_rel}"
+
+    if len(clean_rel) > 1:
+        clean_rel = clean_rel.rstrip("/")
+
+    if clean_base:
+        full_path = f"{clean_base}{clean_rel}" if clean_rel != "/" else clean_base
+    else:
+        full_path = clean_rel
+    return clean_rel, full_path
+
+
 def compile_openapi_yaml(title: str, summary: str, api: APISpec) -> str:
     """Compile APISpec into an OpenAPI 3.1.0 YAML document."""
-    base = api.base_path.rstrip("/")
     paths: dict[str, dict] = {}
 
     for ep in api.endpoints:
-        rel = ep.path if ep.path.startswith("/") else f"/{ep.path}"
-        full_path = f"{base}{rel}" if base and not rel.startswith(base) else rel
+        _, full_path = normalize_api_path(api.base_path, ep.path)
         method = ep.method.lower()
 
         operation: dict = {

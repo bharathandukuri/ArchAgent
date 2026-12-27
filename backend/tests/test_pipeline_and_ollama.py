@@ -185,7 +185,12 @@ async def test_pipeline_emits_validation_error_and_retry_events_on_failure(sampl
             _ollama_chat_resp(sample_spec.erd.model_dump()),
             _ollama_chat_resp(sample_spec.lld.model_dump()),
             _ollama_chat_resp(sample_spec.api.model_dump()),
-            _ollama_chat_resp({"tradeoffs": ["t"], "risks": ["r"]}),
+            _ollama_chat_resp(
+                {
+                    "tradeoffs": ["Cache-aside Redis reduces PostgreSQL read load at high read ratios."],
+                    "risks": ["Cache stampede on popular links mitigated with singleflight locking."],
+                }
+            ),
         ]
     )
 

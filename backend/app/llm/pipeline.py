@@ -40,6 +40,8 @@ from app.validators.spec_validator import (
     validate_erd,
     validate_hld,
     validate_lld,
+    validate_narrative,
+    validate_operations,
 )
 
 
@@ -188,7 +190,8 @@ class ArchPipeline:
                 "You are a software architecture intake analyst. "
                 "Classify any software/app/system design request as intent='generate' EVEN IF NO NUMBERS ARE GIVEN. "
                 "Only set intent='off_topic' if completely unrelated to software systems. "
-                "In user_scale, ONLY populate fields explicitly stated by the user; leave unmentioned fields null. Do NOT invent defaults."
+                "In user_scale, ONLY populate fields explicitly stated by the user (including concurrent_users if stated, e.g. '500 concurrent users'); leave unmentioned fields null. "
+                "Detect workload_needs from the system: 'untrusted_code' (runs user-submitted code), 'long_jobs' (async background jobs), 'file_storage' (uploads/artifacts), 'realtime' (live chat/updates)."
             ),
             user_prompt=f"<user_request>\n{user_prompt}\n</user_request>",
             json_schema=IntentClassification.model_json_schema(),
@@ -203,11 +206,7 @@ class ArchPipeline:
         # Step 2: Operations & App-Specific DAU Proposal
         def _validate_ops_dict(d: dict[str, Any]) -> OperationsSpec:
             ops = OperationsSpec.model_validate(d)
-            seen_ids: set[str] = set()
-            for op in ops.operations:
-                if op.id in seen_ids:
-                    raise SpecValidationError(f"Duplicate operation id: {op.id}")
-                seen_ids.add(op.id)
+            validate_operations(ops)
             return ops
 
         ops_spec: OperationsSpec = await self._run_step(
@@ -216,13 +215,13 @@ class ArchPipeline:
             think=False,
             start_message="Identifying actors, core operations, and application traffic profile...",
             system_prompt=(
-                "Identify the actors and 5 to 12 core operations specific to this application. "
-                "For each operation provide a snake_case id, name, actor, kind ('read' or 'write'), "
-                "realistic calls_per_user_per_day, and payload_kb. "
+                "Identify the actors, actor_shares (fraction of DAU in (0, 1] for EACH actor so admins/interviewers are a realistic minority, not 100% of DAU), and 5 to 12 core operations specific to this application. "
+                "For each operation provide snake_case id, name, actor, kind ('read' or 'write'), realistic data_type ('auth','metadata','code','mcq','text','document','media','analytics','other'), "
+                "realistic calls_per_user_per_day, and realistic payload_kb (e.g. auth/mcq <= 10 KB, code submission <= 64 KB). "
                 "Also propose a realistic demo proposed_dau with a concise one-line proposed_dau_reason specific to this app's domain, "
                 "plus proposed_retention_years, proposed_p99_latency_ms, and proposed_availability_sla. Do NOT compute RPS or storage totals."
             ),
-            user_prompt=f"System: {scope.title}\nSummary: {scope.summary}\nRequirements: {user_prompt}",
+            user_prompt=f"System: {scope.title}\nSummary: {scope.summary}\nWorkload Needs: {scope.workload_needs}\nRequirements: {user_prompt}",
             json_schema=OperationsSpec.model_json_schema(),
             validator=_validate_ops_dict,
             on_event=on_event,
@@ -247,10 +246,10 @@ class ArchPipeline:
         op_ids = [op.id for op in ops_spec.operations]
         valid_op_set = set(op_ids)
 
-        # Step 3: High-Level Design (HLD) — start simple, justify any cache/queue/replica with numbers
+        # Step 3: High-Level Design (HLD) — start simple, justify any cache/queue/replica/sandbox/worker
         def _validate_hld_dict(d: dict[str, Any]) -> HLDSpec:
             hld = HLDSpec.model_validate(d)
-            validate_hld(hld)
+            validate_hld(hld, workload_needs=list(scope.workload_needs))
             return hld
 
         hld: HLDSpec = await self._run_step(
@@ -259,15 +258,15 @@ class ArchPipeline:
             think=False,
             start_message="Designing simplest High-Level Architecture that meets current numbers...",
             system_prompt=(
-                "Design the SIMPLEST High-Level Architecture (HLD) that meets the current scale numbers. "
-                "Start with a single API/app service and primary database when avg_rps < 50 and no strict async/latency target requires splitting. "
-                "Include between 2 and 15 nodes across layers (edge, compute, async, data, external). "
-                "Only add a cache, queue, or read replica if justified by a specific number (e.g., peak_rps, p99_latency_ms, daily_storage_gb), "
-                "and ALWAYS state that exact number in node.justification. "
+                "Design the SIMPLEST High-Level Architecture (HLD) that meets the current scale numbers AND workload_needs. "
+                "Start with a single API/app service and primary database unless numbers OR workload_needs require more. "
+                "If workload_needs contains 'untrusted_code', you MUST include a 'queue', a 'worker', and an isolated 'sandbox' runner node. "
+                "If workload_needs contains 'long_jobs', include 'queue' and 'worker'. If 'file_storage', include 'object_store'. "
+                "Every cache, queue, worker, sandbox, object_store, or replica MUST state the exact number or workload need in node.justification. "
                 "Every node MUST have at least one edge (no orphans), and every edge source/target must match a node id."
             ),
             user_prompt=(
-                f"System: {scope.title}\nSummary: {scope.summary}\n"
+                f"System: {scope.title}\nSummary: {scope.summary}\nWorkload Needs: {scope.workload_needs}\n"
                 f"Requirements: {user_prompt}\nScale Metrics:\n{scale_context}\nOperations:\n{ops_summary}"
             ),
             json_schema=HLDSpec.model_json_schema(),
@@ -289,9 +288,10 @@ class ArchPipeline:
             think=False,
             start_message="Modeling PostgreSQL Entity-Relationship Schema...",
             system_prompt=(
-                "Design a normalized relational database schema (ERD) with 2 to 10 tables supporting all operations. "
+                "Design a normalized relational database schema (ERD) with 2 to 10 tables supporting EVERY write and read operation (including domain data like MCQ questions/answers and test cases if present). "
                 "Every table MUST have columns and at least one primary_key=true column. "
-                "All foreign_keys must reference existing tables and columns."
+                "Multi-table schemas MUST define foreign_keys connecting related tables. "
+                "NEVER put unique=true on status, type, role, kind, or non-one-to-one foreign key columns."
             ),
             user_prompt=(
                 f"System: {scope.title}\nSummary: {scope.summary}\n"
@@ -336,7 +336,14 @@ class ArchPipeline:
 
         def _validate_api_dict(d: dict[str, Any]) -> APISpec:
             api = APISpec.model_validate(d)
-            validate_api(api, valid_node_set, valid_table_set, valid_operation_ids=valid_op_set)
+            validate_api(
+                api,
+                valid_node_set,
+                valid_table_set,
+                valid_operation_ids=valid_op_set,
+                operations=ops_spec.operations,
+                erd=erd,
+            )
             return api
 
         api: APISpec = await self._run_step(
@@ -359,19 +366,27 @@ class ArchPipeline:
             on_event=on_event,
         )
 
+        def _validate_narrative_dict(d: dict[str, Any]) -> NarrativeSpec:
+            nar = NarrativeSpec.model_validate(d)
+            validate_narrative(nar.tradeoffs, nar.risks)
+            return nar
+
         # Step 7: Architectural Trade-offs & Risks
         narrative: NarrativeSpec = await self._run_step(
             step_name="narrative",
             model=target_model,
             think=False,
             start_message="Summarizing trade-offs and failure risks...",
-            system_prompt="List 2-4 concrete architectural trade-offs and 2-4 failure risks with mitigations.",
+            system_prompt=(
+                "List 2-4 concrete architectural trade-offs and 2-4 failure risks with mitigations. "
+                "Each item must be a full, specific sentence explaining the trade-off or risk and mitigation (never placeholders like '...')."
+            ),
             user_prompt=(
                 f"System: {scope.title}\nScale: {scale_context}\n"
                 f"Nodes: {node_ids}\nTables: {table_names}"
             ),
             json_schema=NarrativeSpec.model_json_schema(),
-            validator=lambda d: NarrativeSpec.model_validate(d),
+            validator=_validate_narrative_dict,
             on_event=on_event,
         )
 
@@ -379,6 +394,8 @@ class ArchPipeline:
             title=scope.title,
             summary=scope.summary,
             actors=ops_spec.actors,
+            actor_shares=ops_spec.actor_shares,
+            workload_needs=scope.workload_needs,
             operations=ops_spec.operations,
             scale_metrics=effective_scale,
             hld=hld,

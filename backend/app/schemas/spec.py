@@ -3,12 +3,25 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 ProvenanceKind = Literal["given", "assumed", "calculated"]
+WorkloadNeed = Literal["untrusted_code", "long_jobs", "file_storage", "realtime"]
+OperationDataType = Literal[
+    "auth",
+    "metadata",
+    "code",
+    "mcq",
+    "text",
+    "document",
+    "media",
+    "analytics",
+    "other",
+]
 
 
 class UserGivenScale(BaseModel):
     """Only numbers explicitly stated by the user; unset fields stay None."""
 
     dau: int | None = Field(default=None, ge=1)
+    concurrent_users: int | None = Field(default=None, ge=1)
     avg_rps: float | None = Field(default=None, gt=0)
     peak_rps: float | None = Field(default=None, gt=0)
     read_write_ratio: str | None = None
@@ -25,21 +38,24 @@ class OperationSpec(BaseModel):
     kind: Literal["read", "write"]
     calls_per_user_per_day: float = Field(gt=0)
     payload_kb: float = Field(gt=0)
+    data_type: OperationDataType = "metadata"
     description: str = ""
 
 
 class OperationsSpec(BaseModel):
     actors: list[str] = Field(min_length=1)
+    actor_shares: dict[str, float] = Field(default_factory=dict)
     proposed_dau: int = Field(ge=1)
     proposed_dau_reason: str
     proposed_retention_years: int = Field(default=3, ge=1, le=50)
-    proposed_p99_latency_ms: int = Field(default=200, ge=1)
+    proposed_p99_latency_ms: int = Field(default=200, gt=0)
     proposed_availability_sla: str = Field(default="99.9%")
     operations: list[OperationSpec] = Field(min_length=5, max_length=12)
 
 
 class ScaleMetrics(BaseModel):
     dau: int = Field(ge=1)
+    concurrent_users: int | None = Field(default=None, ge=1)
     dau_reason: str = ""
     avg_rps: float = Field(gt=0)
     peak_rps: float = Field(gt=0)
@@ -59,13 +75,27 @@ class IntentClassification(BaseModel):
     title: str
     summary: str
     user_scale: UserGivenScale = Field(default_factory=UserGivenScale)
+    workload_needs: list[WorkloadNeed] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
     clarifying_questions: list[str] = Field(default_factory=list)
 
 
 class HLDNode(BaseModel):
     id: str
     label: str
-    kind: Literal["client", "gateway", "service", "database", "cache", "queue", "external"]
+    kind: Literal[
+        "client",
+        "cdn",
+        "gateway",
+        "service",
+        "worker",
+        "sandbox",
+        "database",
+        "cache",
+        "queue",
+        "object_store",
+        "external",
+    ]
     technology: str
     layer: Literal["edge", "compute", "data", "async", "external"]
     responsibilities: list[str] = Field(default_factory=list)
@@ -98,6 +128,7 @@ class ForeignKeySpec(BaseModel):
     column: str
     references_table: str
     references_column: str
+    one_to_one: bool = False
 
 
 class TableSpec(BaseModel):
@@ -155,6 +186,8 @@ class ArchitectureSpec(BaseModel):
     title: str
     summary: str
     actors: list[str] = Field(default_factory=list)
+    actor_shares: dict[str, float] = Field(default_factory=dict)
+    workload_needs: list[WorkloadNeed] = Field(default_factory=list)
     operations: list[OperationSpec] = Field(default_factory=list)
     scale_metrics: ScaleMetrics
     hld: HLDSpec

@@ -32,27 +32,60 @@ def compute_scale_from_operations(
     p99_provenance: ProvenanceKind,
     availability_sla: str,
     sla_provenance: ProvenanceKind,
+    actor_shares: dict[str, float] | None = None,
+    concurrent_users: int | None = None,
+    concurrent_provenance: ProvenanceKind = "assumed",
     user_scale: UserGivenScale | None = None,
     peak_multiplier: float = 4.0,
 ) -> ScaleMetrics:
-    """Compute RPS, read/write ratio, payload, and storage deterministically from operations."""
+    """Compute RPS, read/write ratio, payload, and storage deterministically per actor share."""
     if not operations:
         raise ValueError("operations list must be non-empty to compute scale metrics")
 
-    reads_per_day = sum(op.calls_per_user_per_day * dau for op in operations if op.kind == "read")
-    writes_per_day = sum(op.calls_per_user_per_day * dau for op in operations if op.kind == "write")
+    shares = actor_shares or {}
+
+    def _effective_users(op: OperationSpec) -> float:
+        share = shares.get(op.actor, 1.0)
+        return max(dau * share, 0.0)
+
+    reads_per_day = sum(
+        op.calls_per_user_per_day * _effective_users(op)
+        for op in operations
+        if op.kind == "read"
+    )
+    writes_per_day = sum(
+        op.calls_per_user_per_day * _effective_users(op)
+        for op in operations
+        if op.kind == "write"
+    )
     total_calls_per_day = reads_per_day + writes_per_day
-    total_calls_per_user = sum(op.calls_per_user_per_day for op in operations)
+    total_weighted_payload = sum(
+        op.calls_per_user_per_day * _effective_users(op) * op.payload_kb
+        for op in operations
+    )
+    daily_write_kb = sum(
+        op.calls_per_user_per_day * _effective_users(op) * op.payload_kb
+        for op in operations
+        if op.kind == "write"
+    )
 
     calc_avg_rps = max(round(total_calls_per_day / 86_400.0, 2), 0.01)
     calc_peak_rps = max(round(calc_avg_rps * peak_multiplier, 2), 0.01)
+
+    # When concurrent_users is known, peak RPS must at least accommodate concurrent active sessions
+    effective_concurrency = concurrent_users
+    if user_scale and user_scale.concurrent_users is not None:
+        effective_concurrency = user_scale.concurrent_users
+        concurrent_provenance = "given"
+
+    if effective_concurrency is not None and effective_concurrency > 0:
+        concurrency_peak_floor = round(effective_concurrency * 0.5, 2)
+        calc_peak_rps = max(calc_peak_rps, concurrency_peak_floor)
+
     calc_rw_ratio = _format_rw_ratio(reads_per_day, writes_per_day)
     calc_avg_payload_kb = round(
-        sum(op.calls_per_user_per_day * op.payload_kb for op in operations) / total_calls_per_user,
+        total_weighted_payload / total_calls_per_day if total_calls_per_day > 0 else 1.0,
         2,
-    )
-    daily_write_kb = sum(
-        op.calls_per_user_per_day * dau * op.payload_kb for op in operations if op.kind == "write"
     )
     daily_storage_gb = round(daily_write_kb / (1024.0 * 1024.0), 4)
 
@@ -67,6 +100,8 @@ def compute_scale_from_operations(
         "avg_payload_kb": "calculated",
         "daily_storage_gb": "calculated",
     }
+    if effective_concurrency is not None:
+        provenance["concurrent_users"] = concurrent_provenance
 
     avg_rps = calc_avg_rps
     if user_scale and user_scale.avg_rps is not None:
@@ -91,6 +126,7 @@ def compute_scale_from_operations(
     assumed_fields = sorted(k for k, v in provenance.items() if v == "assumed")
     return ScaleMetrics(
         dau=dau,
+        concurrent_users=effective_concurrency,
         dau_reason=dau_reason,
         avg_rps=avg_rps,
         peak_rps=peak_rps,
@@ -111,12 +147,17 @@ def build_initial_scale_metrics(
     ops_spec: OperationsSpec,
 ) -> ScaleMetrics:
     """Resolve user-given numbers vs app-specific assumptions and compute derived numbers."""
+    concurrent_users = user_scale.concurrent_users
+    concurrent_prov: ProvenanceKind = "given" if concurrent_users is not None else "assumed"
+
     if user_scale.dau is not None:
         dau = user_scale.dau
         dau_prov: ProvenanceKind = "given"
         dau_reason = "Provided in requirements"
     else:
         dau = ops_spec.proposed_dau
+        if concurrent_users is not None and dau < concurrent_users:
+            dau = concurrent_users * 4
         dau_prov = "assumed"
         dau_reason = ops_spec.proposed_dau_reason
 
@@ -146,6 +187,9 @@ def build_initial_scale_metrics(
         dau_reason=dau_reason,
         dau_provenance=dau_prov,
         operations=ops_spec.operations,
+        actor_shares=ops_spec.actor_shares,
+        concurrent_users=concurrent_users,
+        concurrent_provenance=concurrent_prov,
         retention_years=retention,
         retention_provenance=ret_prov,
         p99_latency_ms=p99,
@@ -197,6 +241,9 @@ def recalculate_spec_assumptions(
             dau_reason=dau_reason,
             dau_provenance=dau_prov,
             operations=next_ops,
+            actor_shares=updated.actor_shares,
+            concurrent_users=prev.concurrent_users,
+            concurrent_provenance=prev.provenance.get("concurrent_users", "assumed"),
             retention_years=next_ret,
             retention_provenance=ret_prov,
             p99_latency_ms=next_p99,
@@ -214,6 +261,7 @@ def recalculate_spec_assumptions(
         provenance["availability_sla"] = sla_prov
         updated.scale_metrics = ScaleMetrics(
             dau=next_dau,
+            concurrent_users=prev.concurrent_users,
             dau_reason=dau_reason,
             avg_rps=round(prev.avg_rps * ratio, 2),
             peak_rps=round(prev.peak_rps * ratio, 2),

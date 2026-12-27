@@ -17,12 +17,14 @@ LAYER_ORDER = ["edge", "compute", "async", "data", "external"]
 
 def _node_shape(safe_id: str, label: str, tech: str, kind: str) -> str:
     full_label = sanitize_mermaid_label(f"{label} ({tech})" if tech else label)
-    if kind == "database":
+    if kind in ("database", "object_store"):
         return f'{safe_id}[("{full_label}")]'
     if kind == "queue":
         return f'{safe_id}[["{full_label}"]]'
     if kind == "cache":
         return f'{safe_id}(("{full_label}"))'
+    if kind == "sandbox":
+        return f'{safe_id}{{{{"{full_label}"}}}}'
     if kind == "client":
         return f'{safe_id}(["{full_label}"])'
     return f'{safe_id}["{full_label}"]'

@@ -1,7 +1,16 @@
 import re
 from typing import Any
 
-from app.schemas.spec import APISpec, ArchitectureSpec, ERDSpec, HLDSpec, LLDSpec
+from app.compilers.openapi_compiler import normalize_api_path
+from app.schemas.spec import (
+    APISpec,
+    ArchitectureSpec,
+    ERDSpec,
+    HLDSpec,
+    LLDSpec,
+    OperationsSpec,
+    OperationSpec,
+)
 
 
 class SpecValidationError(ValueError):
@@ -15,6 +24,25 @@ class TruncatedResponseError(SpecValidationError):
 MAX_HLD_NODES = 25
 MAX_ERD_TABLES = 15
 MAX_SEQUENCE_FLOWS = 3
+
+_LOW_CARDINALITY_COL_RE = re.compile(
+    r"(^|_)(status|type|role|kind|state|mode|category|phase|stage|level|grade)$",
+    re.IGNORECASE,
+)
+
+_PLACEHOLDER_VALUES = {"...", "..", ".", "n/a", "na", "tbd", "todo", "none", "placeholder", "-"}
+
+_PAYLOAD_MAX_KB: dict[str, float] = {
+    "auth": 32.0,
+    "mcq": 32.0,
+    "analytics": 32.0,
+    "code": 128.0,
+    "metadata": 256.0,
+    "text": 256.0,
+    "document": 10_240.0,
+    "media": 102_400.0,
+    "other": 1_024.0,
+}
 
 
 def check_ollama_response(payload: dict[str, Any]) -> str:
@@ -33,7 +61,61 @@ def check_ollama_response(payload: dict[str, Any]) -> str:
     return content
 
 
-def validate_hld(hld: HLDSpec) -> set[str]:
+def validate_operations(
+    operations: list[OperationSpec] | OperationsSpec,
+    actor_shares: dict[str, float] | None = None,
+) -> None:
+    """Validate operation payload sanity by data_type and actor_shares bounds."""
+    if isinstance(operations, OperationsSpec):
+        ops_list = operations.operations
+        shares = operations.actor_shares
+        actors = operations.actors
+    else:
+        ops_list = operations
+        shares = actor_shares or {}
+        actors = []
+
+    seen_ids: set[str] = set()
+    for op in ops_list:
+        if op.id in seen_ids:
+            raise SpecValidationError(f"Duplicate operation id: {op.id}")
+        seen_ids.add(op.id)
+
+        dtype = op.data_type
+        lower_text = f"{op.id} {op.name} {op.description}".lower()
+        if dtype == "metadata":
+            if any(k in lower_text for k in ("code", "submission", "solution")):
+                dtype = "code"
+            elif any(k in lower_text for k in ("login", "auth", "mcq", "quiz", "answer", "checkin")):
+                dtype = "mcq"
+
+        max_kb = _PAYLOAD_MAX_KB.get(dtype, 256.0)
+        if op.payload_kb > max_kb:
+            raise SpecValidationError(
+                f"Operation '{op.id}' ({dtype}) payload {op.payload_kb} KB exceeds realistic limit ({max_kb} KB)"
+            )
+
+    if shares:
+        for actor, share in shares.items():
+            if share <= 0 or share > 1.0:
+                raise SpecValidationError(
+                    f"Actor share for '{actor}' must be in (0, 1.0] (got {share})"
+                )
+        for actor in actors:
+            if actor not in shares:
+                raise SpecValidationError(f"Missing actor_shares entry for actor '{actor}'")
+        if len(shares) > 1:
+            staff_names = [a for a in shares if any(k in a.lower() for k in ("admin", "interviewer", "instructor", "staff", "moderator"))]
+            primary_names = [a for a in shares if a not in staff_names]
+            if primary_names:
+                for staff in staff_names:
+                    if shares[staff] > 0.5:
+                        raise SpecValidationError(
+                            f"Staff/admin actor '{staff}' share ({shares[staff]}) is unrealistically high when end-users exist"
+                        )
+
+
+def validate_hld(hld: HLDSpec, workload_needs: list[str] | None = None) -> set[str]:
     if not hld.nodes:
         raise SpecValidationError("HLD nodes list cannot be empty")
     if len(hld.nodes) > MAX_HLD_NODES:
@@ -41,22 +123,60 @@ def validate_hld(hld: HLDSpec) -> set[str]:
     if not hld.edges:
         raise SpecValidationError("HLD edges list cannot be empty")
 
+    needs = set(workload_needs or [])
+    need_keywords = ("untrusted", "sandbox", "long_job", "long job", "file", "realtime", "websocket", "concurrent")
+
     node_ids: set[str] = set()
+    kinds_present: set[str] = set()
     for node in hld.nodes:
         if node.id in node_ids:
             raise SpecValidationError(f"Found duplicate HLD node id: {node.id}")
         needs_justification = (
-            node.kind in ("cache", "queue")
+            node.kind in ("cache", "queue", "worker", "sandbox", "object_store")
             or "replica" in node.id.lower()
             or "replica" in node.label.lower()
         )
         if needs_justification:
             just = node.justification.strip()
-            if not just or not re.search(r"\d", just):
+            has_num = bool(re.search(r"\d", just))
+            has_workload = bool(needs) and any(k in just.lower() for k in need_keywords)
+            if not just or (not has_num and not has_workload):
+                reason = "number or workload need" if needs else "number"
                 raise SpecValidationError(
-                    f"Component '{node.id}' ({node.kind}) must state which number justifies it in justification"
+                    f"Component '{node.id}' ({node.kind}) must state which {reason} justifies it in justification"
                 )
         node_ids.add(node.id)
+        kinds_present.add(node.kind)
+
+    if "untrusted_code" in needs:
+        has_queue = "queue" in kinds_present
+        has_worker = "worker" in kinds_present
+        has_sandbox = "sandbox" in kinds_present or any(
+            "sandbox" in n.id.lower() or "sandbox" in n.label.lower() or "sandbox" in n.technology.lower()
+            for n in hld.nodes
+        )
+        if not (has_queue and has_worker and has_sandbox):
+            raise SpecValidationError(
+                "Workload need 'untrusted_code' requires a queue, worker, and isolated sandbox in HLD"
+            )
+    if "long_jobs" in needs:
+        if not ("queue" in kinds_present and ("worker" in kinds_present or "sandbox" in kinds_present)):
+            raise SpecValidationError("Workload need 'long_jobs' requires a queue and worker in HLD")
+    if "file_storage" in needs:
+        has_obj = "object_store" in kinds_present or any(
+            any(tok in (n.technology + " " + n.id).lower() for tok in ("s3", "minio", "blob", "object"))
+            for n in hld.nodes
+        )
+        if not has_obj:
+            raise SpecValidationError("Workload need 'file_storage' requires object storage (object_store) in HLD")
+    if "realtime" in needs:
+        has_rt = any(
+            n.kind in ("cache", "queue")
+            or any(tok in (n.technology + " " + n.id + " " + n.label).lower() for tok in ("websocket", "ws", "realtime", "pubsub", "sse"))
+            for n in hld.nodes
+        )
+        if not has_rt:
+            raise SpecValidationError("Workload need 'realtime' requires a realtime gateway/pubsub/cache component in HLD")
 
     connected: set[str] = set()
     for edge in hld.edges:
@@ -82,6 +202,7 @@ def validate_erd(erd: ERDSpec) -> set[str]:
         )
 
     table_cols: dict[str, set[str]] = {}
+    total_fks = 0
     for table in erd.tables:
         if table.name in table_cols:
             raise SpecValidationError(f"Found duplicate ERD table name: {table.name}")
@@ -90,8 +211,15 @@ def validate_erd(erd: ERDSpec) -> set[str]:
         if not any(col.primary_key for col in table.columns):
             raise SpecValidationError(f"ERD table '{table.name}' must define a primary key")
         table_cols[table.name] = {col.name for col in table.columns}
+        total_fks += len(table.foreign_keys)
+
+    if len(erd.tables) > 1 and total_fks == 0:
+        raise SpecValidationError(
+            "Multi-table ERD must define foreign key relationships between related tables"
+        )
 
     for table in erd.tables:
+        fk_by_col = {fk.column: fk for fk in table.foreign_keys}
         for fk in table.foreign_keys:
             if fk.column not in table_cols[table.name]:
                 raise SpecValidationError(
@@ -106,6 +234,22 @@ def validate_erd(erd: ERDSpec) -> set[str]:
                     f"Foreign key on '{table.name}.{fk.column}' references missing column "
                     f"'{fk.references_table}.{fk.references_column}'"
                 )
+
+        for col in table.columns:
+            if col.unique and not col.primary_key:
+                if _LOW_CARDINALITY_COL_RE.search(col.name):
+                    raise SpecValidationError(
+                        f"Column '{table.name}.{col.name}' represents a status/type/role and must not be UNIQUE"
+                    )
+                if col.name in fk_by_col and not fk_by_col[col.name].one_to_one:
+                    raise SpecValidationError(
+                        f"Foreign key '{table.name}.{col.name}' cannot be UNIQUE unless declared one_to_one=true"
+                    )
+                if col.name.lower().endswith("_id") and col.name not in fk_by_col:
+                    raise SpecValidationError(
+                        f"ID column '{table.name}.{col.name}' without a declared one-to-one foreign key cannot be UNIQUE"
+                    )
+
     return set(table_cols.keys())
 
 
@@ -130,16 +274,43 @@ def validate_lld(lld: LLDSpec, valid_node_ids: set[str]) -> None:
                 )
 
 
+def validate_narrative(tradeoffs: list[str], risks: list[str]) -> None:
+    """Reject placeholder or trivially short trade-offs and risks."""
+    for label, entries in (("tradeoffs", tradeoffs), ("risks", risks)):
+        if not entries:
+            raise SpecValidationError(f"Architecture {label} list cannot be empty")
+        for item in entries:
+            cleaned = item.strip()
+            if cleaned.lower() in _PLACEHOLDER_VALUES or len(cleaned) < 20 or len(cleaned.split()) < 4:
+                raise SpecValidationError(
+                    f"Architecture {label} entry is placeholder or too short: {cleaned!r}"
+                )
+
+
 def validate_api(
     api: APISpec,
     valid_node_ids: set[str],
     valid_table_names: set[str],
     valid_operation_ids: set[str] | None = None,
+    operations: list[OperationSpec] | None = None,
+    erd: ERDSpec | None = None,
 ) -> None:
     if not api.endpoints:
         raise SpecValidationError("API endpoints list cannot be empty")
+
+    # Normalize paths cleanly so base_path appears once
+    base = api.base_path.strip().rstrip("/")
     covered_ops: set[str] = set()
+    ops_endpoints: dict[str, list[list[str]]] = {}
+
     for ep in api.endpoints:
+        norm_rel, full_path = normalize_api_path(base, ep.path)
+        ep.path = norm_rel
+        if base and full_path.count(base) > 1:
+            raise SpecValidationError(
+                f"Endpoint path '{full_path}' repeats base_path '{base}'"
+            )
+
         if ep.service_id not in valid_node_ids:
             raise SpecValidationError(
                 f"API endpoint '{ep.method} {ep.path}' references missing service '{ep.service_id}'"
@@ -156,6 +327,7 @@ def validate_api(
                         f"API endpoint '{ep.method} {ep.path}' references unknown operation '{op_id}'"
                     )
                 covered_ops.add(op_id)
+                ops_endpoints.setdefault(op_id, []).append(ep.tables_touched)
 
     if valid_operation_ids:
         uncovered = sorted(valid_operation_ids - covered_ops)
@@ -164,11 +336,50 @@ def validate_api(
                 f"Every operation must map to at least one API endpoint; unmapped operations: {', '.join(uncovered)}"
             )
 
+    if operations:
+        tables_by_name = {t.name: t for t in erd.tables} if erd is not None else {}
+        for op in operations:
+            if op.kind != "write":
+                continue
+            touched_lists = ops_endpoints.get(op.id, [])
+            if not any(lst for lst in touched_lists):
+                raise SpecValidationError(
+                    f"Write operation '{op.id}' must map to an endpoint that touches at least one table"
+                )
+            if tables_by_name:
+                touched_tables = [tables_by_name[t] for lst in touched_lists for t in lst if t in tables_by_name]
+                combined_tokens = " ".join(
+                    [t.name.lower() + " " + " ".join(c.name.lower() for c in t.columns) for t in touched_tables]
+                )
+                op_text = f"{op.id} {op.name} {op.data_type}".lower()
+                if ("mcq" in op_text or "question" in op_text) and not any(
+                    k in combined_tokens for k in ("mcq", "question", "option", "choice", "answer")
+                ):
+                    raise SpecValidationError(
+                        f"Write operation '{op.id}' has no backing MCQ/question/answer table or columns"
+                    )
+                if "test_case" in op_text or "testcase" in op_text:
+                    if not any(k in combined_tokens for k in ("test_case", "testcase", "test", "expected", "input")):
+                        raise SpecValidationError(
+                            f"Write operation '{op.id}' has no backing test case table or columns"
+                        )
+
 
 def validate_architecture_spec(spec: ArchitectureSpec) -> None:
     """Validate structural caps, non-empty sections, and cross-artifact referential integrity."""
-    node_ids = validate_hld(spec.hld)
+    if spec.operations:
+        validate_operations(spec.operations, actor_shares=spec.actor_shares or None)
+    node_ids = validate_hld(spec.hld, workload_needs=list(spec.workload_needs))
     table_names = validate_erd(spec.erd)
     validate_lld(spec.lld, node_ids)
     valid_ops = {op.id for op in spec.operations} if spec.operations else None
-    validate_api(spec.api, node_ids, table_names, valid_operation_ids=valid_ops)
+    validate_api(
+        spec.api,
+        node_ids,
+        table_names,
+        valid_operation_ids=valid_ops,
+        operations=spec.operations or None,
+        erd=spec.erd,
+    )
+    if spec.tradeoffs or spec.risks:
+        validate_narrative(spec.tradeoffs, spec.risks)
