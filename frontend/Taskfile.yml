@@ -1,0 +1,31 @@
+version: "3"
+
+env:
+  VITE_API_URL: http://127.0.0.1:8000
+  FRONTEND_PORT: "5173"
+
+tasks:
+  install:
+    desc: Install frontend npm dependencies
+    cmds:
+      - npm install
+
+  dev:
+    desc: Run Vite React dev server (uses demo env vars, no .env needed)
+    cmds:
+      - npm run dev -- --port $FRONTEND_PORT
+
+  test:
+    desc: Run Vitest frontend test suite
+    cmds:
+      - npm test
+
+  build:
+    desc: Type-check and build production bundle
+    cmds:
+      - npm run build
+
+  lint:
+    desc: Run oxlint across frontend sources
+    cmds:
+      - npm run lint
