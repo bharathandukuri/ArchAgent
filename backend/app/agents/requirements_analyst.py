@@ -23,7 +23,7 @@ class RequirementsAnalystAgent(BaseAgent[RequirementsAnalystInput, IntentClassif
         "In user_scale, ONLY populate fields explicitly stated by the user "
         "(including concurrent_users when concurrency is mentioned, e.g. '500 concurrent users'); "
         "leave unmentioned fields null. Do NOT invent defaults. "
-        "Detect workload_needs from the system: 'untrusted_code' (executes user code), "
+        "Detect workload_needs ONLY when genuinely required by the app: 'untrusted_code' (compiles/executes arbitrary user-submitted programming code such as coding judges, NOT promo codes, course codes, or QR codes), "
         "'long_jobs' (async background jobs), 'file_storage' (uploads/artifacts), "
         "'realtime' (live updates/chat). List key system constraints in constraints."
     )
