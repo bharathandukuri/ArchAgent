@@ -43,10 +43,15 @@ class MermaidRepairResponse(BaseModel):
     repaired_code: str
 
 
+class ProjectRenameRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+
+
 class ProjectSummaryOut(BaseModel):
     id: uuid.UUID
     title: str
     slug: str
+    prompt_excerpt: str
     latest_version_num: int
     created_at: datetime
     updated_at: datetime
@@ -55,6 +60,8 @@ class ProjectSummaryOut(BaseModel):
 class SpecVersionSummaryOut(BaseModel):
     id: uuid.UUID
     version_num: int
+    parent_version_id: uuid.UUID | None = None
+    user_prompt: str = ""
     change_summary: str
     created_at: datetime
 
@@ -95,10 +102,14 @@ def _get_pipeline(request: Request) -> ArchPipeline:
 
 def _to_project_summary(project: Project) -> ProjectSummaryOut:
     latest_num = max((v.version_num for v in project.versions), default=0)
+    raw_prompt = project.versions[0].user_prompt if project.versions else ""
+    clean_prompt = " ".join(raw_prompt.split())
+    excerpt = f"{clean_prompt[:157]}..." if len(clean_prompt) > 160 else clean_prompt
     return ProjectSummaryOut(
         id=project.id,
         title=project.title,
         slug=project.slug,
+        prompt_excerpt=excerpt,
         latest_version_num=latest_num,
         created_at=project.created_at,
         updated_at=project.updated_at,
@@ -129,6 +140,8 @@ def _build_workspace_response(project: Project, target_version: SpecVersion) -> 
             SpecVersionSummaryOut(
                 id=v.id,
                 version_num=v.version_num,
+                parent_version_id=v.parent_version_id,
+                user_prompt=v.user_prompt,
                 change_summary=v.change_summary,
                 created_at=v.created_at,
             )
@@ -309,6 +322,32 @@ async def get_project(
     if project is None or not project.versions:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
     return _build_workspace_response(project, project.versions[-1])
+
+
+@router.patch("/projects/{project_id}", response_model=ProjectSummaryOut)
+async def rename_project(
+    project_id: uuid.UUID,
+    body: ProjectRenameRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> ProjectSummaryOut:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    updated = await repo.rename_project(project, body.title)
+    return _to_project_summary(updated)
+
+
+@router.delete("/projects/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_project(
+    project_id: uuid.UUID,
+    session: AsyncSession = Depends(get_db_session),
+) -> None:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    await repo.delete_project(project)
 
 
 @router.get("/projects/{project_id}/versions/{version_num}", response_model=ProjectWorkspaceResponse)

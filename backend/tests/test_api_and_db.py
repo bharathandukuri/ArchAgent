@@ -231,6 +231,26 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
             )
             assert bad_gen.status_code == 422
 
+            # Prompt excerpt, rename (PATCH), and delete (DELETE)
+            listed_after = (await client.get("/api/projects")).json()
+            target_summary = next(p for p in listed_after if p["id"] == project_id)
+            assert "URL shortener" in target_summary["prompt_excerpt"]
+
+            renamed = await client.patch(
+                f"/api/projects/{project_id}",
+                json={"title": "Renamed URL Service"},
+            )
+            assert renamed.status_code == 200
+            assert renamed.json()["title"] == "Renamed URL Service"
+
+            deleted = await client.delete(f"/api/projects/{project_id}")
+            assert deleted.status_code == 204
+            assert (await client.get(f"/api/projects/{project_id}")).status_code == 404
+            assert (await client.delete(f"/api/projects/{project_id}")).status_code == 404
+            assert (
+                await client.patch(f"/api/projects/{project_id}", json={"title": "Nope"})
+            ).status_code == 404
+
 
 @pytest.mark.asyncio
 @respx.mock

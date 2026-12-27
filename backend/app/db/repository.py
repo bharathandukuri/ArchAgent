@@ -96,3 +96,13 @@ class ProjectRepository:
         await self.session.refresh(version)
         await self.session.refresh(project)
         return version
+
+    async def rename_project(self, project: Project, title: str) -> Project:
+        project.title = title.strip()
+        await self.session.commit()
+        await self.session.refresh(project)
+        return project
+
+    async def delete_project(self, project: Project) -> None:
+        await self.session.delete(project)
+        await self.session.commit()

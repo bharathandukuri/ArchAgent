@@ -89,6 +89,34 @@ export async function getProjectVersion(
   return handleJson<ProjectWorkspaceResponse>(res)
 }
 
+export async function renameProject(
+  projectId: string,
+  title: string
+): Promise<ProjectSummary> {
+  const res = await fetch(`/api/projects/${projectId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title }),
+  })
+  return handleJson<ProjectSummary>(res)
+}
+
+export async function deleteProject(projectId: string): Promise<void> {
+  const res = await fetch(`/api/projects/${projectId}`, {
+    method: "DELETE",
+  })
+  if (!res.ok) {
+    let detail = `Delete failed (${res.status})`
+    try {
+      const body = await res.json()
+      if (body?.detail) detail = String(body.detail)
+    } catch {
+      // ignore
+    }
+    throw new Error(detail)
+  }
+}
+
 export async function generateProjectStream(
   payload: {
     prompt: string

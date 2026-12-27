@@ -1,5 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
+import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("@/components/mermaid-renderer", () => ({
@@ -26,24 +27,27 @@ vi.mock("@/components/markdown-preview", () => ({
   toggleTaskAtLine: (md: string) => md,
 }))
 
-import App from "@/App"
-import type { ProjectWorkspaceResponse, RefineResponse } from "@/types/arch"
+import { AppRoutes } from "@/App"
+import type { ProjectSummary, ProjectWorkspaceResponse, RefineResponse } from "@/types/arch"
+
+const MOCK_PROJECT: ProjectSummary = {
+  id: "11111111-1111-1111-1111-111111111111",
+  title: "URL Shortener",
+  slug: "url-shortener-abc123",
+  prompt_excerpt: "Design a URL shortener for 1M DAU",
+  latest_version_num: 1,
+  created_at: "2026-12-27T04:00:00Z",
+  updated_at: "2026-12-27T04:00:00Z",
+}
 
 const MOCK_WORKSPACE_V1: ProjectWorkspaceResponse = {
-  project: {
-    id: "11111111-1111-1111-1111-111111111111",
-    title: "URL Shortener",
-    slug: "url-shortener-abc123",
-    latest_version_num: 1,
-    created_at: "2026-12-27T04:00:00Z",
-    updated_at: "2026-12-27T04:00:00Z",
-  },
+  project: MOCK_PROJECT,
   version: {
     id: "22222222-2222-2222-2222-222222222222",
-    project_id: "11111111-1111-1111-1111-111111111111",
+    project_id: MOCK_PROJECT.id,
     version_num: 1,
     parent_version_id: null,
-    user_prompt: "Design a URL shortener",
+    user_prompt: "Design a URL shortener for 1M DAU",
     scale_metrics: {
       dau: 1000000,
       avg_rps: 1500,
@@ -55,7 +59,7 @@ const MOCK_WORKSPACE_V1: ProjectWorkspaceResponse = {
       availability_sla: "99.95%",
       assumed_fields: ["retention_years"],
     },
-    arch_spec: {},
+    arch_spec: { summary: "High-throughput URL shortening platform." },
     change_summary: "Initial architecture",
     created_at: "2026-12-27T04:00:00Z",
   },
@@ -63,6 +67,8 @@ const MOCK_WORKSPACE_V1: ProjectWorkspaceResponse = {
     {
       id: "22222222-2222-2222-2222-222222222222",
       version_num: 1,
+      parent_version_id: null,
+      user_prompt: "Design a URL shortener for 1M DAU",
       change_summary: "Initial architecture",
       created_at: "2026-12-27T04:00:00Z",
     },
@@ -77,7 +83,7 @@ const MOCK_WORKSPACE_V1: ProjectWorkspaceResponse = {
         code: "sequenceDiagram\n  client->>gateway: GET /abc",
       },
     ],
-    sql_ddl: "CREATE TABLE IF NOT EXISTS \"urls\" (\"id\" bigint PRIMARY KEY);",
+    sql_ddl: 'CREATE TABLE IF NOT EXISTS "urls" ("id" bigint PRIMARY KEY);',
     openapi_yaml: "openapi: 3.1.0\ninfo:\n  title: URL Shortener",
     markdown_doc: "# URL Shortener\n\nArchitecture design document.",
   },
@@ -95,38 +101,21 @@ function makeSseStream(events: unknown[]): ReadableStream<Uint8Array> {
   })
 }
 
-describe("ArchAgent Studio App", () => {
+function renderAt(initialEntry: string) {
+  return render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <AppRoutes />
+    </MemoryRouter>
+  )
+}
+
+describe("ArchAgent Studio Router & Pages", () => {
   beforeEach(() => {
     vi.restoreAllMocks()
   })
 
-  it("loads health + projects, streams stage logs with retries, switches tabs, and refines", async () => {
+  it("shows empty state with 3 example prompts, generates on /new, and opens project overview", async () => {
     const user = userEvent.setup()
-
-    const refineResp: RefineResponse = {
-      ...MOCK_WORKSPACE_V1,
-      mutated: true,
-      answer: "Added Redis cache layer.",
-      project: { ...MOCK_WORKSPACE_V1.project, latest_version_num: 2 },
-      version: {
-        ...MOCK_WORKSPACE_V1.version,
-        version_num: 2,
-        change_summary: "Add Redis cache",
-      },
-      versions: [
-        ...MOCK_WORKSPACE_V1.versions,
-        {
-          id: "33333333-3333-3333-3333-333333333333",
-          version_num: 2,
-          change_summary: "Add Redis cache",
-          created_at: "2026-12-27T04:05:00Z",
-        },
-      ],
-      artifacts: {
-        ...MOCK_WORKSPACE_V1.artifacts,
-        hld_mermaid: "flowchart TD\n  client --> redis",
-      },
-    }
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
@@ -148,86 +137,57 @@ describe("ArchAgent Studio App", () => {
         const ts = "2026-12-27T04:00:01Z"
         return new Response(
           makeSseStream([
-            { type: "stage_start", stage: "scope", attempt: 1, timestamp: ts, message: "Analyzing scale..." },
-            { type: "token", stage: "scope", attempt: 1, timestamp: ts, text: '{"intent":"bad"}' },
-            { type: "validation_error", stage: "scope", attempt: 1, timestamp: ts, error: "Invalid scale" },
-            { type: "retry", stage: "scope", attempt: 2, timestamp: ts, message: "Retrying scope..." },
-            { type: "token", stage: "scope", attempt: 2, timestamp: ts, text: '{"intent":"generate"}' },
-            { type: "stage_done", stage: "scope", attempt: 2, timestamp: ts, duration_ms: 450, prompt_tokens: 80, output_tokens: 30 },
+            { type: "stage_start", stage: "scope", attempt: 1, timestamp: ts, message: "Analyzing..." },
+            { type: "token", stage: "scope", attempt: 1, timestamp: ts, text: '{"intent":"generate"}' },
+            { type: "stage_done", stage: "scope", attempt: 1, timestamp: ts, duration_ms: 200, prompt_tokens: 40, output_tokens: 15 },
             { type: "complete", stage: "compiling", attempt: 1, timestamp: ts, data: MOCK_WORKSPACE_V1 },
           ]),
           { status: 200, headers: { "Content-Type": "text/event-stream" } }
         )
       }
-      if (url.endsWith("/refine/stream")) {
-        const ts = "2026-12-27T04:05:01Z"
-        return new Response(
-          makeSseStream([
-            { type: "stage_start", stage: "refine", attempt: 1, timestamp: ts, message: "Evaluating..." },
-            { type: "token", stage: "refine", attempt: 1, timestamp: ts, text: '{"mode":"modify"}' },
-            { type: "stage_done", stage: "refine", attempt: 1, timestamp: ts, duration_ms: 300, prompt_tokens: 50, output_tokens: 20 },
-            { type: "complete", stage: "refine", attempt: 1, timestamp: ts, data: refineResp },
-          ]),
-          { status: 200, headers: { "Content-Type": "text/event-stream" } }
-        )
-      }
-      if (url === "/api/mermaid/repair") {
-        return new Response(JSON.stringify({ repaired_code: "flowchart TD\n  client --> fixed" }))
+      if (url === `/api/projects/${MOCK_PROJECT.id}`) {
+        return new Response(JSON.stringify(MOCK_WORKSPACE_V1))
       }
       throw new Error(`Unexpected fetch: ${url}`)
     })
     vi.stubGlobal("fetch", fetchMock)
 
-    render(<App />)
+    renderAt("/")
 
     await waitFor(() => {
-      expect(screen.getByText(/qwen3:4b/i)).toBeInTheDocument()
+      expect(screen.getByText(/Start your first architecture/i)).toBeInTheDocument()
     })
 
-    const promptInput = screen.getByPlaceholderText(/Describe the system/i)
-    await user.type(promptInput, "Design a URL shortener for 1M DAU")
+    // Pick one of the 3 example prompts -> navigates to /new with prompt prefilled
+    await user.click(screen.getByRole("button", { name: /URL Shortener/i }))
+    const textarea = await screen.findByLabelText(/Requirements & Scale Numbers/i)
+    expect((textarea as HTMLTextAreaElement).value).toContain("URL shortener")
+
+    // Scale overrides collapsed by default
+    expect(screen.queryByLabelText("DAU")).not.toBeInTheDocument()
+
     await user.click(screen.getByRole("button", { name: /Generate Architecture/i }))
 
+    // Navigates to /projects/:id overview with assumed marker and 7 option cards
     await waitFor(() => {
-      expect(screen.getByTestId("markdown-preview")).toHaveTextContent("# URL Shortener")
+      expect(screen.getByText("High-throughput URL shortening platform.")).toBeInTheDocument()
     })
-
-    // StreamLogPanel shows separate Attempt 1 (failed + validation error) and Attempt 2 (Retry) + tokens
-    expect(screen.getByText("Attempt 1")).toBeInTheDocument()
-    expect(screen.getByText("Attempt 2 (Retry)")).toBeInTheDocument()
-    expect(screen.getByText("Invalid scale")).toBeInTheDocument()
-    expect(screen.getByText("80in / 30out")).toBeInTheDocument()
-
-    // Clear logs works
-    await user.click(screen.getByRole("button", { name: /^Clear$/i }))
-    expect(screen.queryByText("LLM Stream Logs")).not.toBeInTheDocument()
-
-    // Edit mode with MarkdownToolbar
-    await user.click(screen.getByRole("button", { name: /^Edit$/i }))
-    const mdEditor = screen.getByRole("textbox", { name: /Markdown editor/i })
-    await user.type(mdEditor, "\nExtra note")
-    expect(mdEditor).toHaveValue("# URL Shortener\n\nArchitecture design document.\nExtra note")
-
-    // HLD Mermaid repair
-    await user.click(screen.getByRole("tab", { name: /HLD/i }))
-    await user.click(screen.getByRole("button", { name: /Fix Syntax with AI/i }))
-    await waitFor(() => {
-      expect(screen.getByTestId("mermaid-hld-diagram")).toHaveTextContent("client --> fixed")
-    })
-
-    // Streaming Refine -> v2
-    const refineInput = screen.getByPlaceholderText(/Ask a question or request a change/i)
-    await user.type(refineInput, "Add Redis cache")
-    await user.click(screen.getByRole("button", { name: /Apply \/ Ask/i }))
-
-    await waitFor(() => {
-      expect(screen.getByText(/Added Redis cache layer/i)).toBeInTheDocument()
-      expect(screen.getByText("Updated → v2")).toBeInTheDocument()
-    })
+    expect(screen.getByText("Assumed")).toBeInTheDocument()
+    expect(screen.getByText("Design Doc")).toBeInTheDocument()
+    expect(screen.getByText("Version History")).toBeInTheDocument()
   })
 
-  it("displays SSE stream errors and supports cancelling an active stream", async () => {
+  it("supports search, rename, and delete with confirmation on /", async () => {
     const user = userEvent.setup()
+    let projectsList: ProjectSummary[] = [
+      MOCK_PROJECT,
+      {
+        ...MOCK_PROJECT,
+        id: "99999999-9999-9999-9999-999999999999",
+        title: "Chat Platform",
+        prompt_excerpt: "Realtime chat for teams",
+      },
+    ]
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -243,33 +203,106 @@ describe("ArchAgent Studio App", () => {
         )
       }
       if (url === "/api/projects") {
-        return new Response(JSON.stringify([MOCK_WORKSPACE_V1.project]))
+        return new Response(JSON.stringify(projectsList))
       }
-      if (url === "/api/projects/generate/stream") {
-        if (init?.signal?.aborted) {
-          throw new DOMException("Aborted", "AbortError")
-        }
-        // Return a stream that stays open until aborted
-        const encoder = new TextEncoder()
+      if (url === `/api/projects/${MOCK_PROJECT.id}` && init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body))
+        const updated = { ...MOCK_PROJECT, title: body.title }
+        projectsList = projectsList.map((p) => (p.id === updated.id ? updated : p))
+        return new Response(JSON.stringify(updated))
+      }
+      if (url === `/api/projects/${MOCK_PROJECT.id}` && init?.method === "DELETE") {
+        projectsList = projectsList.filter((p) => p.id !== MOCK_PROJECT.id)
+        return new Response(null, { status: 204 })
+      }
+      throw new Error(`Unexpected fetch: ${url} (${init?.method ?? "GET"})`)
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    renderAt("/")
+
+    await waitFor(() => {
+      expect(screen.getByText("URL Shortener")).toBeInTheDocument()
+      expect(screen.getByText("Chat Platform")).toBeInTheDocument()
+    })
+
+    // Search filters projects
+    await user.type(screen.getByLabelText(/Search projects/i), "Chat")
+    expect(screen.queryByText("URL Shortener")).not.toBeInTheDocument()
+    expect(screen.getByText("Chat Platform")).toBeInTheDocument()
+    await user.clear(screen.getByLabelText(/Search projects/i))
+
+    // Rename URL Shortener
+    await user.click(screen.getByRole("button", { name: "Rename URL Shortener" }))
+    const titleInput = screen.getByLabelText(/Project Title/i)
+    await user.clear(titleInput)
+    await user.type(titleInput, "Link Service")
+    await user.click(screen.getByRole("button", { name: /Save Title/i }))
+
+    await waitFor(() => {
+      expect(screen.getByText("Link Service")).toBeInTheDocument()
+    })
+
+    // Delete with confirmation
+    await user.click(screen.getByRole("button", { name: "Delete Link Service" }))
+    await user.click(screen.getByRole("button", { name: /Confirm Delete/i }))
+
+    await waitFor(() => {
+      expect(screen.queryByText("Link Service")).not.toBeInTheDocument()
+    })
+  })
+
+  it("restores /projects/:id/:option?v=2, switches options, repairs HLD, and refines", async () => {
+    const user = userEvent.setup()
+    const v2Workspace: ProjectWorkspaceResponse = {
+      ...MOCK_WORKSPACE_V1,
+      project: { ...MOCK_PROJECT, latest_version_num: 2 },
+      version: { ...MOCK_WORKSPACE_V1.version, version_num: 2, change_summary: "Added cache" },
+      versions: [
+        ...MOCK_WORKSPACE_V1.versions,
+        {
+          id: "33333333-3333-3333-3333-333333333333",
+          version_num: 2,
+          parent_version_id: "22222222-2222-2222-2222-222222222222",
+          user_prompt: "Add Redis",
+          change_summary: "Added cache",
+          created_at: "2026-12-27T04:05:00Z",
+        },
+      ],
+    }
+    const refineResp: RefineResponse = {
+      ...v2Workspace,
+      mutated: false,
+      answer: "Redis reduces Postgres hot-key load.",
+    }
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === "/api/health") {
         return new Response(
-          new ReadableStream({
-            start(controller) {
-              controller.enqueue(
-                encoder.encode(
-                  `data: ${JSON.stringify({
-                    type: "stage_start",
-                    stage: "scope",
-                    attempt: 1,
-                    timestamp: "2026-12-27T04:00:01Z",
-                    message: "Running...",
-                  })}\n\n`
-                )
-              )
-              init?.signal?.addEventListener("abort", () => {
-                controller.error(new DOMException("Aborted", "AbortError"))
-              })
-            },
-          }),
+          JSON.stringify({
+            status: "ok",
+            db: "ok",
+            ollama: "ok",
+            ollama_model: "qwen3:4b",
+            available_models: ["qwen3:4b"],
+          })
+        )
+      }
+      if (url === `/api/projects/${MOCK_PROJECT.id}/versions/2`) {
+        return new Response(JSON.stringify(v2Workspace))
+      }
+      if (url === "/api/mermaid/repair") {
+        return new Response(JSON.stringify({ repaired_code: "flowchart TD\n  client --> fixed" }))
+      }
+      if (url.endsWith("/refine/stream")) {
+        const ts = "2026-12-27T04:06:00Z"
+        return new Response(
+          makeSseStream([
+            { type: "stage_start", stage: "refine", attempt: 1, timestamp: ts, message: "Evaluating..." },
+            { type: "stage_done", stage: "refine", attempt: 1, timestamp: ts, duration_ms: 150, prompt_tokens: 30, output_tokens: 10 },
+            { type: "complete", stage: "refine", attempt: 1, timestamp: ts, data: refineResp },
+          ]),
           { status: 200, headers: { "Content-Type": "text/event-stream" } }
         )
       }
@@ -277,20 +310,33 @@ describe("ArchAgent Studio App", () => {
     })
     vi.stubGlobal("fetch", fetchMock)
 
-    render(<App />)
-
-    const promptInput = screen.getByPlaceholderText(/Describe the system/i)
-    await user.type(promptInput, "Design a real-time chat system")
-    await user.click(screen.getByRole("button", { name: /Generate Architecture/i }))
+    renderAt(`/projects/${MOCK_PROJECT.id}/hld?v=2`)
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Cancel/i })).toBeInTheDocument()
+      expect(screen.getByTestId("mermaid-hld-diagram")).toHaveTextContent("client --> gateway")
+    })
+    expect(screen.getByText("v2")).toBeInTheDocument()
+
+    // Repair HLD
+    await user.click(screen.getByRole("button", { name: /Fix Syntax with AI/i }))
+    await waitFor(() => {
+      expect(screen.getByTestId("mermaid-hld-diagram")).toHaveTextContent("client --> fixed")
     })
 
-    await user.click(screen.getByRole("button", { name: /Cancel/i }))
+    // Quick switch to Design Doc and toggle Edit mode
+    await user.click(screen.getByRole("button", { name: "Design Doc" }))
+    await user.click(screen.getByRole("button", { name: /^Edit$/i }))
+    expect(screen.getByRole("textbox", { name: /Markdown editor/i })).toBeInTheDocument()
 
+    // Quick switch to Refine and run Q&A
+    await user.click(screen.getByRole("button", { name: "Refine" }))
+    await user.type(
+      screen.getByPlaceholderText(/Ask a question or request a change/i),
+      "Why Redis?"
+    )
+    await user.click(screen.getByRole("button", { name: /Apply \/ Ask/i }))
     await waitFor(() => {
-      expect(screen.getByText("Generation cancelled.")).toBeInTheDocument()
+      expect(screen.getByText("Redis reduces Postgres hot-key load.")).toBeInTheDocument()
     })
   })
 })

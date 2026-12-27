@@ -14,6 +14,7 @@ export interface ProjectSummary {
   id: string
   title: string
   slug: string
+  prompt_excerpt: string
   latest_version_num: number
   created_at: string
   updated_at: string
@@ -22,6 +23,8 @@ export interface ProjectSummary {
 export interface SpecVersionSummary {
   id: string
   version_num: number
+  parent_version_id?: string | null
+  user_prompt?: string
   change_summary: string
   created_at: string
 }
