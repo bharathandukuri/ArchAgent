@@ -206,13 +206,13 @@ def _table_tokens(table: TableSpec) -> str:
     return (table.name + " " + " ".join(c.name for c in table.columns)).lower()
 
 
-def _validate_write_op_backing_tables(
+def _write_op_backing_error(
     op: OperationSpec,
     tables: list[TableSpec],
     *,
     available_tables: list[TableSpec] | None = None,
-) -> None:
-    """Verify write operations have backing MCQ/question or test case tables/columns."""
+) -> str | None:
+    """Return an error string if a write operation lacks backing MCQ/question or test case tables/columns."""
     combined_tokens = " ".join(_table_tokens(t) for t in tables)
     op_text = f"{op.id} {op.name} {op.data_type}".lower()
 
@@ -224,9 +224,7 @@ def _validate_write_op_backing_tables(
                 matching = [t.name for t in available_tables if any(k in _table_tokens(t) for k in mcq_keys)]
                 if matching:
                     hint = f" (include one of: {', '.join(matching)})"
-            raise SpecValidationError(
-                f"Write operation '{op.id}' has no backing MCQ/question/answer table or columns{hint}"
-            )
+            return f"Write operation '{op.id}' has no backing MCQ/question/answer table or columns{hint}"
 
     if "test_case" in op_text or "testcase" in op_text:
         tc_keys = ("test_case", "testcase", "test", "expected", "input")
@@ -236,9 +234,8 @@ def _validate_write_op_backing_tables(
                 matching = [t.name for t in available_tables if any(k in _table_tokens(t) for k in tc_keys)]
                 if matching:
                     hint = f" (include one of: {', '.join(matching)})"
-            raise SpecValidationError(
-                f"Write operation '{op.id}' has no backing test case table or columns{hint}"
-            )
+            return f"Write operation '{op.id}' has no backing test case table or columns{hint}"
+    return None
 
 
 def validate_erd(erd: ERDSpec, operations: list[OperationSpec] | None = None) -> set[str]:
@@ -299,9 +296,14 @@ def validate_erd(erd: ERDSpec, operations: list[OperationSpec] | None = None) ->
                     )
 
     if operations:
+        erd_errors: list[str] = []
         for op in operations:
             if op.kind == "write":
-                _validate_write_op_backing_tables(op, erd.tables)
+                err = _write_op_backing_error(op, erd.tables)
+                if err:
+                    erd_errors.append(err)
+        if erd_errors:
+            raise SpecValidationError("; ".join(erd_errors))
 
     return set(table_cols.keys())
 
@@ -391,21 +393,27 @@ def validate_api(
 
     if operations:
         tables_by_name = {t.name: t for t in erd.tables} if erd is not None else {}
+        api_write_errors: list[str] = []
         for op in operations:
             if op.kind != "write":
                 continue
             touched_lists = ops_endpoints.get(op.id, [])
             if not any(lst for lst in touched_lists):
-                raise SpecValidationError(
+                api_write_errors.append(
                     f"Write operation '{op.id}' must map to an endpoint that touches at least one table"
                 )
+                continue
             if tables_by_name:
                 touched_tables = [tables_by_name[t] for lst in touched_lists for t in lst if t in tables_by_name]
-                _validate_write_op_backing_tables(
+                err = _write_op_backing_error(
                     op,
                     touched_tables,
                     available_tables=list(erd.tables) if erd is not None else None,
                 )
+                if err:
+                    api_write_errors.append(err)
+        if api_write_errors:
+            raise SpecValidationError("; ".join(api_write_errors))
 
 
 def validate_architecture_spec(spec: ArchitectureSpec) -> None:

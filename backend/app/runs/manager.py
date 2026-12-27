@@ -533,7 +533,7 @@ class RunManager:
                     run_row.error_message = str(exc)
                     run_row.finished_at = datetime.now(timezone.utc)
                 proj_row = await e_session.get(Project, project_id)
-                if proj_row is not None and proj_row.status in ("queued", "generating"):
+                if proj_row is not None and proj_row.status in ("queued", "generating", "interrupted"):
                     loaded = await ProjectRepository(e_session).get_project(project_id)
                     proj_row.status = "ready" if (loaded and loaded.versions) else "failed"
                 await e_session.commit()
