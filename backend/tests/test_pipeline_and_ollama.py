@@ -68,6 +68,7 @@ async def test_pipeline_generate_5_steps_with_dynamic_enums_and_stream_events(sa
         _ollama_chat_resp(sample_spec.lld.model_dump()),
         _ollama_chat_resp(sample_spec.api.model_dump()),
         _ollama_chat_resp({"tradeoffs": sample_spec.tradeoffs, "risks": sample_spec.risks}),
+        _ollama_chat_resp({"approved": True, "findings": []}),
     ]
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -86,7 +87,7 @@ async def test_pipeline_generate_5_steps_with_dynamic_enums_and_stream_events(sa
     assert result.spec.scale_metrics.dau == 1_000_000
     assert result.spec.scale_metrics.provenance["dau"] == "given"
     assert result.spec.scale_metrics.provenance["avg_rps"] == "calculated"
-    assert len(captured_requests) == 7
+    assert len(captured_requests) == 8
     assert all(req["stream"] is True for req in captured_requests)
     assert captured_requests[0]["think"] is False
     assert captured_requests[3]["think"] is False
@@ -103,7 +104,7 @@ async def test_pipeline_generate_5_steps_with_dynamic_enums_and_stream_events(sa
     assert any(e["type"] == "stage_start" and e["stage"] == "operations" for e in captured_events)
     assert any(e["type"] == "token" and e["stage"] == "hld" and e["text"] for e in captured_events)
     done_evts = [e for e in captured_events if e["type"] == "stage_done"]
-    assert len(done_evts) == 7
+    assert len(done_evts) == 8
     for evt in captured_events:
         assert "stage" in evt
         assert "attempt" in evt
@@ -191,6 +192,7 @@ async def test_pipeline_emits_validation_error_and_retry_events_on_failure(sampl
                     "risks": ["Cache stampede on popular links mitigated with singleflight locking."],
                 }
             ),
+            _ollama_chat_resp({"approved": True, "findings": []}),
         ]
     )
 

@@ -58,6 +58,7 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
             _ollama_chat_resp(sample_spec.lld.model_dump()),
             _ollama_chat_resp(sample_spec.api.model_dump()),
             _ollama_chat_resp({"tradeoffs": sample_spec.tradeoffs, "risks": sample_spec.risks}),
+            _ollama_chat_resp({"approved": True, "findings": []}),
             # 2. refine (qa - no mutation)
             _ollama_chat_resp({"mode": "qa", "answer": "Redis avoids Postgres hot-key overload."}),
             # 3. refine (modify - creates v2)
@@ -81,6 +82,7 @@ async def test_full_api_lifecycle_and_edge_cases(test_settings, sample_spec):
             _ollama_chat_resp(sample_spec.lld.model_dump()),
             _ollama_chat_resp(sample_spec.api.model_dump()),
             _ollama_chat_resp({"tradeoffs": sample_spec.tradeoffs, "risks": sample_spec.risks}),
+            _ollama_chat_resp({"approved": True, "findings": []}),
             # 6. stream refine (creates v2 on streamed project)
             _ollama_chat_resp(
                 {
@@ -339,6 +341,7 @@ async def test_refine_from_older_version_branches_parent_and_increments_latest_p
             _ollama_chat_resp(sample_spec.lld.model_dump()),
             _ollama_chat_resp(sample_spec.api.model_dump()),
             _ollama_chat_resp({"tradeoffs": sample_spec.tradeoffs, "risks": sample_spec.risks}),
+            _ollama_chat_resp({"approved": True, "findings": []}),
             _ollama_chat_resp(
                 {
                     "mode": "modify",
@@ -496,6 +499,7 @@ async def test_regenerate_match_and_transactional_merge(test_settings, sample_sp
             _ollama_chat_resp(sample_spec.lld.model_dump()),
             _ollama_chat_resp(sample_spec.api.model_dump()),
             _ollama_chat_resp({"tradeoffs": sample_spec.tradeoffs, "risks": sample_spec.risks}),
+            _ollama_chat_resp({"approved": True, "findings": []}),
         ]
 
     respx.post("http://localhost:11434/api/chat").mock(

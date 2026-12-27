@@ -89,6 +89,7 @@ async def test_proposal_accept_direct_edit_diff_and_restore(test_settings, sampl
             _ollama_chat_resp(sample_spec.lld.model_dump()),
             _ollama_chat_resp(sample_spec.api.model_dump()),
             _ollama_chat_resp({"tradeoffs": sample_spec.tradeoffs, "risks": sample_spec.risks}),
+            _ollama_chat_resp({"approved": True, "findings": []}),
             # Proposed refine (does NOT save version yet)
             _ollama_chat_resp(
                 {

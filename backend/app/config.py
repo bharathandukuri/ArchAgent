@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     ollama_classifier_model: str = "qwen3:4b"
     ollama_num_ctx: int = 8192
     ollama_timeout_seconds: int = 120
+    agent_models: dict[str, str] = {}
     cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
 

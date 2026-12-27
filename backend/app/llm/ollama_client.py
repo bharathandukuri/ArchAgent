@@ -19,6 +19,7 @@ class OllamaChatResult:
     data: dict[str, Any]
     prompt_tokens: int = 0
     output_tokens: int = 0
+    thinking: str = ""
 
 
 TokenCallback = Callable[[str], Awaitable[None]]
@@ -41,6 +42,7 @@ class OllamaClient:
         think: bool = False,
         temperature: float = 0.2,
         on_token: TokenCallback | None = None,
+        on_thinking: TokenCallback | None = None,
         batch_interval_s: float = 0.1,
     ) -> OllamaChatResult:
         target_model = model or self.settings.ollama_model
@@ -60,8 +62,10 @@ class OllamaClient:
         }
 
         content_parts: list[str] = []
+        thinking_parts: list[str] = []
         final_chunk: dict[str, Any] = {}
         token_buf: list[str] = []
+        thinking_buf: list[str] = []
         last_flush = time.monotonic()
 
         async def flush_tokens() -> None:
@@ -71,6 +75,11 @@ class OllamaClient:
                 token_buf.clear()
                 last_flush = time.monotonic()
                 await on_token(text)
+            if thinking_buf and on_thinking is not None:
+                ttext = "".join(thinking_buf)
+                thinking_buf.clear()
+                last_flush = time.monotonic()
+                await on_thinking(ttext)
 
         try:
             async with httpx.AsyncClient(timeout=self.settings.ollama_timeout_seconds) as client:
@@ -94,7 +103,16 @@ class OllamaClient:
                         if not isinstance(chunk, dict):
                             raise SpecValidationError("Ollama stream chunk must be an object")
 
-                        delta = (chunk.get("message") or {}).get("content") or ""
+                        msg = chunk.get("message") or {}
+                        think_delta = msg.get("thinking") or ""
+                        if think_delta:
+                            thinking_parts.append(think_delta)
+                            if on_thinking is not None:
+                                thinking_buf.append(think_delta)
+                                if time.monotonic() - last_flush >= batch_interval_s:
+                                    await flush_tokens()
+
+                        delta = msg.get("content") or ""
                         if delta:
                             content_parts.append(delta)
                             if on_token is not None:
@@ -144,6 +162,7 @@ class OllamaClient:
             data=parsed,
             prompt_tokens=int(final_chunk.get("prompt_eval_count") or 0),
             output_tokens=int(final_chunk.get("eval_count") or 0),
+            thinking="".join(thinking_parts).strip(),
         )
 
     async def health_check(self) -> tuple[bool, list[str]]:

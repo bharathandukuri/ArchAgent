@@ -180,6 +180,7 @@ class APISpec(BaseModel):
 class NarrativeSpec(BaseModel):
     tradeoffs: list[str] = Field(default_factory=list)
     risks: list[str] = Field(default_factory=list)
+    review_findings: list[str] = Field(default_factory=list)
 
 
 class ArchitectureSpec(BaseModel):
@@ -196,6 +197,7 @@ class ArchitectureSpec(BaseModel):
     api: APISpec
     tradeoffs: list[str] = Field(default_factory=list)
     risks: list[str] = Field(default_factory=list)
+    review_findings: list[str] = Field(default_factory=list)
 
 
 class SequenceDiagramArtifact(BaseModel):
