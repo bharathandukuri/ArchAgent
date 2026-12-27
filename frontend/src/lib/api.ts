@@ -1,4 +1,6 @@
 import type {
+  AgentRunDetail,
+  AgentRunSummary,
   ArchSpecData,
   HealthStatus,
   MutationBatch,
@@ -8,6 +10,7 @@ import type {
   ProjectWorkspaceResponse,
   RefineResponse,
   RefineStreamResult,
+  RunStartedResponse,
   ScaleMetrics,
   ScalePlanStreamResult,
   StreamEvent,
@@ -309,6 +312,98 @@ export async function updateAssumptions(
     body: JSON.stringify(payload),
   })
   return handleJson<ProjectWorkspaceResponse>(res)
+}
+
+export async function enqueueGenerateRun(payload: {
+  prompt: string
+  scale_overrides?: ScaleMetrics | null
+  model?: string | null
+  agent_models?: Record<string, string> | null
+}): Promise<RunStartedResponse> {
+  const res = await fetch("/api/runs/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })
+  return handleJson<RunStartedResponse>(res)
+}
+
+export async function enqueueProjectRun(
+  projectId: string,
+  payload: {
+    kind: "regenerate" | "refine" | "plan_scale"
+    prompt?: string
+    base_version_num?: number
+    propose?: boolean
+    multiplier?: number
+    target_dau?: number
+    scale_overrides?: ScaleMetrics | null
+    model?: string | null
+    agent_models?: Record<string, string> | null
+  }
+): Promise<RunStartedResponse> {
+  const res = await fetch(`/api/projects/${projectId}/runs`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })
+  return handleJson<RunStartedResponse>(res)
+}
+
+export async function getRunDetail(runId: string, afterId = 0): Promise<AgentRunDetail> {
+  const res = await fetch(`/api/runs/${runId}?after_id=${afterId}`)
+  return handleJson<AgentRunDetail>(res)
+}
+
+export async function cancelBackgroundRun(runId: string): Promise<AgentRunSummary> {
+  const res = await fetch(`/api/runs/${runId}/cancel`, { method: "POST" })
+  return handleJson<AgentRunSummary>(res)
+}
+
+export async function retryBackgroundRun(runId: string): Promise<AgentRunSummary> {
+  const res = await fetch(`/api/runs/${runId}/retry`, { method: "POST" })
+  return handleJson<AgentRunSummary>(res)
+}
+
+export async function streamBackgroundRun(
+  runId: string,
+  onEvent: (event: StreamEvent<Record<string, unknown>>) => void,
+  opts?: { afterId?: number; signal?: AbortSignal }
+): Promise<Record<string, unknown> | null> {
+  const afterId = opts?.afterId ?? 0
+  const res = await fetch(`/api/runs/${runId}/stream?after_id=${afterId}`, {
+    signal: opts?.signal,
+  })
+  if (!res.ok) {
+    return handleJson<Record<string, unknown>>(res)
+  }
+  const reader = res.body?.getReader()
+  if (!reader) return null
+
+  const decoder = new TextDecoder()
+  let buffer = ""
+  let finalResult: Record<string, unknown> | null = null
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split("\n")
+    buffer = lines.pop() ?? ""
+    for (const rawLine of lines) {
+      const line = rawLine.trim()
+      if (!line.startsWith("data: ")) continue
+      const event = JSON.parse(line.slice(6)) as StreamEvent<Record<string, unknown>>
+      onEvent(event)
+      if (event.type === "error") {
+        throw new Error(event.message || "Run failed")
+      }
+      if (event.type === "complete" && event.data !== undefined) {
+        finalResult = event.data
+      }
+    }
+  }
+  return finalResult
 }
 
 export async function repairMermaid(

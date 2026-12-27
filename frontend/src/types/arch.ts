@@ -26,12 +26,47 @@ export interface ScaleMetrics {
   assumed_fields: string[]
 }
 
+export type ProjectStatus =
+  | "queued"
+  | "generating"
+  | "ready"
+  | "failed"
+  | "cancelled"
+  | "interrupted"
+
+export interface AgentRunSummary {
+  id: string
+  project_id: string
+  kind: "generate" | "regenerate" | "refine" | "plan_scale"
+  status: ProjectStatus
+  user_prompt: string
+  current_agent: string | null
+  failed_agent: string | null
+  progress: number
+  error_message: string | null
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+}
+
+export interface AgentRunDetail extends AgentRunSummary {
+  result_data?: Record<string, unknown> | null
+  events: StreamEvent[]
+}
+
+export interface RunStartedResponse {
+  project: ProjectSummary
+  run: AgentRunSummary
+}
+
 export interface ProjectSummary {
   id: string
   title: string
   slug: string
+  status?: ProjectStatus
   prompt_excerpt: string
   latest_version_num: number
+  latest_run?: AgentRunSummary | null
   created_at: string
   updated_at: string
 }
@@ -139,6 +174,7 @@ export interface ArchSpecData {
   api?: { base_path?: string; endpoints: EndpointSpec[] }
   tradeoffs?: string[]
   risks?: string[]
+  review_findings?: string[]
   [key: string]: unknown
 }
 
@@ -171,9 +207,11 @@ export interface CompiledArtifacts {
 
 export interface ProjectWorkspaceResponse {
   project: ProjectSummary
-  version: SpecVersion
+  version: SpecVersion | null
   versions: SpecVersionSummary[]
-  artifacts: CompiledArtifacts
+  artifacts: CompiledArtifacts | null
+  active_run?: AgentRunSummary | null
+  runs?: AgentRunSummary[]
 }
 
 export interface SpecDiff {
@@ -196,6 +234,8 @@ export interface ProposalOut {
   answer: string
   bottleneck?: string | null
   added_or_changed: string[]
+  plan_steps?: string[]
+  affected_agents?: string[]
   diff: SpecDiff
   proposed_spec: ArchSpecData
   artifacts: CompiledArtifacts
@@ -222,6 +262,8 @@ export type ScalePlanStreamResult = ScalePlanResponse | ProposalStreamResult
 export interface VersionDiffResponse {
   from_version: number
   to_version: number
+  plan_steps?: string[]
+  affected_agents?: string[]
   diff: SpecDiff
 }
 
@@ -253,29 +295,40 @@ export interface HealthStatus {
 export type StreamEventType =
   | "stage_start"
   | "token"
+  | "thinking"
+  | "plan"
   | "validation_error"
   | "retry"
   | "stage_done"
+  | "review_unresolved"
   | "complete"
   | "error"
 
 export interface StreamEvent<TData = unknown> {
+  id?: number
   type: StreamEventType
   stage: string
+  agent?: string | null
   attempt: number
   timestamp: string
   message?: string
   text?: string
   error?: string
+  model?: string
+  resumed?: boolean
   duration_ms?: number
   prompt_tokens?: number
   output_tokens?: number
+  plan_steps?: string[]
+  affected_agents?: string[]
+  findings?: string[]
   data?: TData
 }
 
 export interface AttemptLog {
   attempt: number
   rawOutput: string
+  thinkingOutput?: string
   validationError?: string
   status: "running" | "failed" | "done"
 }
@@ -283,6 +336,9 @@ export interface AttemptLog {
 export interface StageLog {
   id: string
   stage: string
+  agent?: string
+  model?: string
+  resumed?: boolean
   status: "running" | "retrying" | "done" | "error"
   startedAtMs: number
   endedAtMs?: number

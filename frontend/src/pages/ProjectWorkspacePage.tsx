@@ -44,30 +44,36 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
+import { ConfirmationCard } from "@/components/ai/ConfirmationCard"
 import {
   DirectEditDialogs,
   type DirectEditTarget,
 } from "@/components/workspace/DirectEditDialogs"
-import { ProposalBanner } from "@/components/workspace/ProposalBanner"
 import { VersionTimelineDrawer } from "@/components/workspace/VersionTimelineDrawer"
-import { WorkspaceSidePanel } from "@/components/workspace/WorkspaceSidePanel"
+import {
+  WorkspaceSidePanel,
+  type ChatTurn,
+} from "@/components/workspace/WorkspaceSidePanel"
 import { useProjectWorkspace } from "@/hooks/useProjectWorkspace"
 import { useStreamLogs } from "@/hooks/useStreamLogs"
 import {
   acceptProposal,
+  cancelBackgroundRun,
   deleteProject,
   diffProjectVersions,
   directEditProject,
-  planProjectScaleStream,
-  refineProjectStream,
-  regenerateProjectStream,
+  enqueueProjectRun,
+  getRunDetail,
   renameProject,
   repairMermaid,
   restoreProjectVersion,
+  retryBackgroundRun,
+  streamBackgroundRun,
   updateAssumptions,
 } from "@/lib/api"
 import { downloadTextFile } from "@/lib/presets"
 import type {
+  AgentRunSummary,
   ArchSpecData,
   MutationBatch,
   OperationSpec,
@@ -138,12 +144,23 @@ export function ProjectWorkspacePage() {
 
   const [aiQuery, setAiQuery] = React.useState("")
   const [aiBusy, setAiBusy] = React.useState(false)
-  const [aiAnswer, setAiAnswer] = React.useState<string | null>(null)
+  const [chatHistory, setChatHistory] = React.useState<ChatTurn[]>([])
   const [aiError, setAiError] = React.useState<string | null>(null)
   const [savingAssumptions, setSavingAssumptions] = React.useState(false)
+  const [liveRun, setLiveRun] = React.useState<AgentRunSummary | null>(null)
+  const [replayTrigger, setReplayTrigger] = React.useState(0)
 
-  const { stages, applyEvent, clear: clearLogs } = useStreamLogs()
+  const {
+    stages,
+    setStages,
+    planSteps,
+    affectedAgents,
+    reviewFindings,
+    applyEvent,
+    clear: clearLogs,
+  } = useStreamLogs()
   const abortRef = React.useRef<AbortController | null>(null)
+  const attachedRunIdRef = React.useRef<string | null>(null)
 
   const editorRef = React.useRef<HTMLTextAreaElement>(null)
   const { adapter, stats, onChange: handleMarkdownChange, textareaProps } =
@@ -154,10 +171,98 @@ export function ProjectWorkspacePage() {
       onOpenLink: () => setLinkDialogOpen(true),
     })
 
-  const displayArtifacts = proposal ? proposal.artifacts : workspace?.artifacts
+  const displayArtifacts = proposal ? proposal.artifacts : workspace?.artifacts ?? null
   const displaySpec: ArchSpecData | undefined = proposal
     ? proposal.proposed_spec
-    : workspace?.version.arch_spec
+    : workspace?.version?.arch_spec
+
+  React.useEffect(() => {
+    if (!workspace) return
+    setLiveRun(workspace.active_run ?? null)
+  }, [workspace])
+
+  // Attach / replay / resume live stream when workspace has an active or recent background run
+  React.useEffect(() => {
+    const run = workspace?.active_run
+    if (!run) return
+    const isRunning = run.status === "queued" || run.status === "generating"
+    const runKey = `${run.id}:${replayTrigger}:${run.status}`
+    if (attachedRunIdRef.current === runKey) return
+    attachedRunIdRef.current = runKey
+
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    let cancelled = false
+
+    async function syncRun() {
+      if (!run) return
+      clearLogs()
+      if (isRunning) {
+        setAiBusy(true)
+        setAiError(null)
+        try {
+          const resultData = await streamBackgroundRun(
+            run.id,
+            (evt) => {
+              applyEvent(evt)
+              if (evt.type === "stage_start") {
+                setLiveRun((prev) =>
+                  prev
+                    ? { ...prev, status: "generating", current_agent: evt.agent ?? evt.stage }
+                    : prev
+                )
+              }
+            },
+            { afterId: 0, signal: controller.signal }
+          )
+          if (cancelled) return
+          if (resultData && "proposal" in resultData && resultData.proposal) {
+            const prop = resultData.proposal as ProposalOut
+            setProposal(prop)
+            setChatHistory((prev) => [
+              ...prev,
+              { id: `resp-${Date.now()}`, role: "assistant", text: prop.answer },
+            ])
+            showToast("Proposal ready — review and Accept or Discard")
+          } else {
+            if (resultData && typeof resultData.answer === "string") {
+              setChatHistory((prev) => [
+                ...prev,
+                { id: `resp-${Date.now()}`, role: "assistant", text: String(resultData.answer) },
+              ])
+            }
+            await reload()
+          }
+        } catch (err) {
+          if (!cancelled && !(err instanceof DOMException && err.name === "AbortError")) {
+            setAiError(err instanceof Error ? err.message : "Run failed")
+            await reload()
+          }
+        } finally {
+          if (!cancelled) setAiBusy(false)
+        }
+      } else {
+        try {
+          const detail = await getRunDetail(run.id)
+          if (cancelled) return
+          setLiveRun(detail)
+          setAiError(detail.error_message)
+          for (const ev of detail.events) {
+            applyEvent(ev)
+          }
+        } catch {
+          // ignore trace lookup failures when viewing old projects
+        }
+      }
+    }
+
+    void syncRun()
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [workspace?.active_run, replayTrigger, applyEvent, clearLogs, reload, showToast, setStages])
 
   React.useEffect(() => {
     if (!displayArtifacts) return
@@ -247,127 +352,95 @@ export function ProjectWorkspacePage() {
     )
   }
 
-  const handleSubmitRefine = async (queryText: string) => {
-    if (!workspace || !queryText.trim() || aiBusy) return
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
-
+  const launchProjectBackgroundRun = async (
+    payload: {
+      kind: "regenerate" | "refine" | "plan_scale"
+      prompt?: string
+      multiplier?: number
+      target_dau?: number
+      propose?: boolean
+    },
+    userChatText?: string
+  ) => {
+    if (!workspace || aiBusy) return
     setAiBusy(true)
     setAiError(null)
-    clearLogs()
+    if (userChatText) {
+      setChatHistory((prev) => [
+        ...prev,
+        { id: `usr-${Date.now()}`, role: "user", text: userChatText },
+      ])
+    }
     try {
-      const res = await refineProjectStream(
-        workspace.project.id,
-        {
-          query: queryText.trim(),
-          base_version_num: workspace.version.version_num,
-          propose: true,
-        },
-        (evt) => applyEvent(evt),
-        controller.signal
+      const started = await enqueueProjectRun(workspace.project.id, {
+        ...payload,
+        base_version_num: workspace.version?.version_num,
+      })
+      setLiveRun(started.run)
+      setWorkspace((prev) =>
+        prev ? { ...prev, project: started.project, active_run: started.run } : prev
       )
-      if ("proposal" in res) {
-        setProposal(res.proposal)
-        setAiAnswer(res.proposal.answer)
-        setAiQuery("")
-        showToast("Proposal ready — review and Accept or Discard")
-      } else {
-        setAiAnswer(res.answer)
-        if (res.mutated) {
-          setWorkspace(res)
-          updateUrlParams({ v: String(res.version.version_num) })
-          showToast(`Created version v${res.version.version_num}`)
-        }
-        setAiQuery("")
-      }
+      setReplayTrigger((t) => t + 1)
     } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        setAiError("Request cancelled.")
-      } else {
-        setAiError(err instanceof Error ? err.message : "Refinement failed")
-      }
-    } finally {
-      if (abortRef.current === controller) abortRef.current = null
+      setAiError(err instanceof Error ? err.message : "Failed to start background run")
       setAiBusy(false)
     }
+  }
+
+  const handleSubmitRefine = async (queryText: string) => {
+    if (!queryText.trim()) return
+    setAiQuery("")
+    await launchProjectBackgroundRun(
+      { kind: "refine", prompt: queryText.trim(), propose: true },
+      queryText.trim()
+    )
   }
 
   const handlePlanScale = async (opts: { multiplier?: number; targetDau?: number }) => {
-    if (!workspace || aiBusy) return
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
-
-    setAiBusy(true)
-    setAiError(null)
-    clearLogs()
-    try {
-      const res = await planProjectScaleStream(
-        workspace.project.id,
-        {
-          multiplier: opts.multiplier,
-          target_dau: opts.targetDau,
-          base_version_num: workspace.version.version_num,
-          propose: true,
-        },
-        (evt) => applyEvent(evt),
-        controller.signal
-      )
-      if ("proposal" in res) {
-        setProposal(res.proposal)
-        setAiAnswer(res.proposal.answer)
-        showToast("Scale proposal ready — review and Accept or Discard")
-      } else {
-        setWorkspace(res)
-        setAiAnswer(res.answer)
-        updateUrlParams({ v: String(res.version.version_num) })
-        showToast(`Created scale plan v${res.version.version_num}`)
-      }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        setAiError("Scale planning cancelled.")
-      } else {
-        setAiError(err instanceof Error ? err.message : "Scale planning failed")
-      }
-    } finally {
-      if (abortRef.current === controller) abortRef.current = null
-      setAiBusy(false)
-    }
+    const label = opts.multiplier ? `${opts.multiplier}x` : `${opts.targetDau?.toLocaleString()} DAU`
+    await launchProjectBackgroundRun(
+      {
+        kind: "plan_scale",
+        multiplier: opts.multiplier,
+        target_dau: opts.targetDau,
+        propose: true,
+      },
+      `Plan for ${label}`
+    )
   }
 
   const handleRegenerate = async (promptText: string) => {
-    if (!workspace || !promptText.trim() || aiBusy) return
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
+    if (!promptText.trim()) return
+    await launchProjectBackgroundRun(
+      { kind: "regenerate", prompt: promptText.trim() },
+      `Regenerate: ${promptText.trim()}`
+    )
+  }
 
-    setAiBusy(true)
-    setAiError(null)
-    clearLogs()
+  const handleCancelRun = async () => {
+    if (!liveRun) return
     try {
-      const updated = await regenerateProjectStream(
-        workspace.project.id,
-        {
-          prompt: promptText,
-          base_version_num: workspace.version.version_num,
-        },
-        (evt) => applyEvent(evt),
-        controller.signal
-      )
-      setProposal(null)
-      setWorkspace(updated)
-      updateUrlParams({ v: String(updated.version.version_num) })
-      showToast(`Regenerated v${updated.version.version_num}`)
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        setAiError("Regeneration cancelled.")
-      } else {
-        setAiError(err instanceof Error ? err.message : "Regeneration failed")
-      }
-    } finally {
-      if (abortRef.current === controller) abortRef.current = null
+      const cancelled = await cancelBackgroundRun(liveRun.id)
+      setLiveRun(cancelled)
       setAiBusy(false)
+      showToast("Run cancelled")
+      await reload()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Cancel failed", "default")
+    }
+  }
+
+  const handleRetryRun = async () => {
+    if (!liveRun) return
+    try {
+      const retried = await retryBackgroundRun(liveRun.id)
+      setLiveRun(retried)
+      setAiError(null)
+      setWorkspace((prev) => (prev ? { ...prev, active_run: retried } : prev))
+      setReplayTrigger((t) => t + 1)
+      showToast("Retrying run from checkpoint")
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : "Retry failed")
     }
   }
 
@@ -384,8 +457,19 @@ export function ProjectWorkspacePage() {
       })
       setProposal(null)
       setWorkspace(saved)
-      updateUrlParams({ v: String(saved.version.version_num) })
-      showToast(`Saved version v${saved.version.version_num}`)
+      setChatHistory((prev) => [
+        ...prev,
+        {
+          id: `ckpt-${Date.now()}`,
+          role: "assistant",
+          text: `Accepted: ${proposal.change_summary}`,
+          checkpointVersion: saved.version?.version_num,
+        },
+      ])
+      if (saved.version) {
+        updateUrlParams({ v: String(saved.version.version_num) })
+        showToast(`Saved version v${saved.version.version_num}`)
+      }
     } catch (err) {
       setAiError(err instanceof Error ? err.message : "Failed to save proposal")
     } finally {
@@ -394,7 +478,7 @@ export function ProjectWorkspacePage() {
   }
 
   const handleDirectEditSave = async (batch: MutationBatch) => {
-    if (!workspace) return
+    if (!workspace || !workspace.version) return
     setDirectSaving(true)
     setDirectError(null)
     try {
@@ -405,8 +489,10 @@ export function ProjectWorkspacePage() {
       setProposal(null)
       setWorkspace(saved)
       setDirectTarget(null)
-      updateUrlParams({ v: String(saved.version.version_num) })
-      showToast(`Saved direct edit as v${saved.version.version_num}`)
+      if (saved.version) {
+        updateUrlParams({ v: String(saved.version.version_num) })
+        showToast(`Saved direct edit as v${saved.version.version_num}`)
+      }
     } catch (err) {
       setDirectError(err instanceof Error ? err.message : "Direct edit failed validation")
     } finally {
@@ -420,7 +506,7 @@ export function ProjectWorkspacePage() {
     retention_years: number
     p99_latency_ms: number
   }) => {
-    if (!workspace) return
+    if (!workspace || !workspace.version) return
     setSavingAssumptions(true)
     setAiError(null)
     try {
@@ -430,8 +516,10 @@ export function ProjectWorkspacePage() {
       })
       setProposal(null)
       setWorkspace(updated)
-      updateUrlParams({ v: String(updated.version.version_num) })
-      showToast(`Updated scale assumptions -> v${updated.version.version_num}`)
+      if (updated.version) {
+        updateUrlParams({ v: String(updated.version.version_num) })
+        showToast(`Updated scale assumptions -> v${updated.version.version_num}`)
+      }
     } catch (err) {
       setAiError(err instanceof Error ? err.message : "Failed to update assumptions")
     } finally {
@@ -460,8 +548,10 @@ export function ProjectWorkspacePage() {
       setProposal(null)
       setWorkspace(saved)
       setHistoryOpen(false)
-      updateUrlParams({ v: String(saved.version.version_num) })
-      showToast(`Restored v${versionNum} as v${saved.version.version_num}`)
+      if (saved.version) {
+        updateUrlParams({ v: String(saved.version.version_num) })
+        showToast(`Restored v${versionNum} as v${saved.version.version_num}`)
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Restore failed", "default")
     } finally {
@@ -516,7 +606,7 @@ export function ProjectWorkspacePage() {
     )
   }
 
-  if (error || !workspace || !displayArtifacts) {
+  if (error || !workspace) {
     return (
       <div className="rounded-xl border border-destructive/40 bg-destructive/10 p-6 text-sm text-destructive">
         <p>{error || "Project not found"}</p>
@@ -532,12 +622,16 @@ export function ProjectWorkspacePage() {
     )
   }
 
-  const vNum = workspace.version.version_num
+  const vNum = workspace.version?.version_num ?? 0
   const nodes = displaySpec?.hld?.nodes ?? []
   const tables = displaySpec?.erd?.tables ?? []
   const endpoints = displaySpec?.api?.endpoints ?? []
-  const scaleMetrics = displaySpec?.scale_metrics ?? workspace.version.scale_metrics
+  const scaleMetrics = displaySpec?.scale_metrics ?? workspace.version?.scale_metrics
   const operations = displaySpec?.operations ?? []
+  const unresolvedFindings =
+    displaySpec?.review_findings && displaySpec.review_findings.length > 0
+      ? displaySpec.review_findings
+      : reviewFindings
 
   return (
     <div className="space-y-4 pb-16 lg:pb-0">
@@ -561,24 +655,27 @@ export function ProjectWorkspacePage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Badge variant="secondary">v{vNum}</Badge>
-          <Select value={String(vNum)} onValueChange={handleVersionChange}>
-            <SelectTrigger aria-label="Select version" className="h-8 w-[170px] text-xs">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {workspace.versions.map((v) => (
-                <SelectItem key={v.id} value={String(v.version_num)}>
-                  v{v.version_num} — {v.change_summary.slice(0, 22)}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          {vNum > 0 ? <Badge variant="secondary">v{vNum}</Badge> : null}
+          {workspace.versions.length > 0 ? (
+            <Select value={String(vNum)} onValueChange={handleVersionChange}>
+              <SelectTrigger aria-label="Select version" className="h-8 w-[170px] text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {workspace.versions.map((v) => (
+                  <SelectItem key={v.id} value={String(v.version_num)}>
+                    v{v.version_num} — {v.change_summary.slice(0, 22)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          ) : null}
 
           <Button
             type="button"
             size="xs"
             variant="outline"
+            disabled={workspace.versions.length === 0}
             onClick={() => setHistoryOpen(true)}
           >
             <History className="size-3.5" />
@@ -605,11 +702,11 @@ export function ProjectWorkspacePage() {
         </div>
       </div>
 
-      {/* Main split: Center tabs + Side Assistant Panel */}
+      {/* Main split: Center tabs + Resizable Chat & Trace Side Panel */}
       <div className="flex flex-col gap-5 lg:flex-row lg:items-start">
         <div className="min-w-0 flex-1 space-y-4">
           {proposal ? (
-            <ProposalBanner
+            <ConfirmationCard
               proposal={proposal}
               accepting={acceptingProposal}
               onAccept={handleAcceptProposal}
@@ -617,7 +714,37 @@ export function ProjectWorkspacePage() {
             />
           ) : null}
 
-          {/* Center navigation tabs */}
+          {unresolvedFindings.length > 0 ? (
+            <div className="space-y-1 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 text-xs">
+              <div className="flex items-center gap-1.5 font-medium text-amber-700 dark:text-amber-300">
+                <AlertTriangle className="size-4 shrink-0" />
+                Unresolved Reviewer Findings (after max review rounds)
+              </div>
+              <ul className="list-disc space-y-0.5 pl-5 text-muted-foreground">
+                {unresolvedFindings.map((finding, idx) => (
+                  <li key={idx}>{finding}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          {!displayArtifacts ? (
+            <Card className="p-6">
+              <div className="space-y-2 text-sm">
+                <p className="font-semibold capitalize">
+                  Status: {liveRun?.status ?? workspace.project.status ?? "queued"}
+                  {liveRun?.current_agent ? ` · Current agent: ${liveRun.current_agent}` : ""}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {liveRun?.status === "failed" || liveRun?.status === "interrupted" || liveRun?.status === "cancelled"
+                    ? liveRun.error_message || "Run stopped before v1 completed. Use Retry in the Trace panel to resume from the failed agent."
+                    : "The specialized multi-agent team is building your architecture in the background. You can watch live progress in Chat & Trace, refresh, or navigate away safely."}
+                </p>
+              </div>
+            </Card>
+          ) : (
+            <>
+              {/* Center navigation tabs */}
           <div
             role="tablist"
             aria-label="Workspace views"
@@ -644,7 +771,7 @@ export function ProjectWorkspacePage() {
           {/* Tab: HLD */}
           {activeTab === "hld" ? (
             <div className="space-y-4">
-              <ScaleSummaryGrid scale={scaleMetrics} />
+              {scaleMetrics ? <ScaleSummaryGrid scale={scaleMetrics} /> : null}
 
               <Card>
                 <CardHeader className="border-b pb-3">
@@ -925,7 +1052,7 @@ export function ProjectWorkspacePage() {
           ) : null}
 
           {/* Tab: Assumptions */}
-          {activeTab === "assumptions" ? (
+          {activeTab === "assumptions" && scaleMetrics ? (
             <div className="space-y-4">
               <ScaleSummaryGrid scale={scaleMetrics} />
               <AssumptionsTable
@@ -1051,22 +1178,32 @@ export function ProjectWorkspacePage() {
               </CardContent>
             </Card>
           ) : null}
+            </>
+          )}
         </div>
 
-        {/* Always-visible assistant side panel (bottom sheet on mobile) */}
+        {/* Always-visible resizable Chat & Trace panel (mobile Sheet) */}
         <WorkspaceSidePanel
           query={aiQuery}
           onQueryChange={setAiQuery}
           busy={aiBusy}
-          lastAnswer={aiAnswer}
+          chatHistory={chatHistory}
           error={aiError}
           stages={stages}
+          runStatus={liveRun?.status ?? workspace.project.status}
+          progress={liveRun?.progress}
+          currentAgent={liveRun?.current_agent}
+          failedAgent={liveRun?.failed_agent}
+          planSteps={planSteps}
+          affectedAgents={affectedAgents}
           onSubmitRefine={handleSubmitRefine}
           onPlanScale={handlePlanScale}
           onRegenerate={handleRegenerate}
-          onCancelStream={() => abortRef.current?.abort()}
+          onCancelRun={() => void handleCancelRun()}
+          onRetryRun={liveRun ? () => void handleRetryRun() : undefined}
           onClearLogs={clearLogs}
-          defaultPrompt={workspace.version.user_prompt}
+          defaultPrompt={workspace.version?.user_prompt ?? liveRun?.user_prompt ?? ""}
+          hasVersion={Boolean(workspace.version)}
         />
       </div>
 
@@ -1130,7 +1267,7 @@ export function ProjectWorkspacePage() {
               variant="destructive"
               onClick={() => {
                 setDiscardPending(true)
-                setMarkdownDraft(displayArtifacts.markdown_doc)
+                if (displayArtifacts) setMarkdownDraft(displayArtifacts.markdown_doc)
               }}
             >
               Leave &amp; Discard

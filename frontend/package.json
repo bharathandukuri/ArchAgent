@@ -13,6 +13,7 @@
   "dependencies": {
     "@base-ui/react": "^1.10.0",
     "@fontsource-variable/geist": "^6.0.0",
+    "@shadcn/react": "^0.3.1",
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.2",
     "katex": "^0.19.3",

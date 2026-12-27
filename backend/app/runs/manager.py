@@ -471,6 +471,15 @@ class RunManager:
                         ws["added_or_changed"] = sp_res.added_or_changed
                         result_payload = ws
 
+            await on_event(
+                make_stream_event(
+                    "complete",
+                    stage="compiling" if kind in ("generate", "regenerate") else kind,
+                    attempt=1,
+                    data=result_payload,
+                )
+            )
+
             async with self.session_factory() as f_session:
                 run_row = await f_session.get(AgentRun, run_id)
                 if run_row is not None:
@@ -483,14 +492,6 @@ class RunManager:
                     proj_row.status = "ready"
                 await f_session.commit()
 
-            await on_event(
-                make_stream_event(
-                    "complete",
-                    stage="compiling" if kind in ("generate", "regenerate") else kind,
-                    attempt=1,
-                    data=result_payload,
-                )
-            )
             await self._close_subscribers(run_id)
 
         except asyncio.CancelledError:

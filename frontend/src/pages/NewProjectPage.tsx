@@ -2,7 +2,7 @@ import * as React from "react"
 import { AlertCircle, ChevronDown, ChevronRight, SlidersHorizontal, Sparkles } from "lucide-react"
 import { Link, useLocation, useNavigate } from "react-router-dom"
 
-import { StreamLogPanel } from "@/components/StreamLogPanel"
+import { PromptComposer } from "@/components/ai/PromptComposer"
 import { useToast } from "@/components/ToastProvider"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -16,10 +16,7 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Spinner } from "@/components/ui/spinner"
-import { Textarea } from "@/components/ui/textarea"
-import { useStreamLogs } from "@/hooks/useStreamLogs"
-import { generateProjectStream, matchProjects, regenerateProjectStream } from "@/lib/api"
+import { enqueueGenerateRun, enqueueProjectRun, matchProjects } from "@/lib/api"
 import { DEFAULT_SCALE, EXAMPLE_PROMPTS } from "@/lib/presets"
 import type { ProjectMatch, ScaleMetrics } from "@/types/arch"
 
@@ -61,78 +58,53 @@ export function NewProjectPage() {
   const [useScaleOverrides, setUseScaleOverrides] = React.useState(false)
   const [scaleForm, setScaleForm] = React.useState<ScaleMetrics>(DEFAULT_SCALE)
 
-  const [generating, setGenerating] = React.useState(false)
+  const [submitting, setSubmitting] = React.useState(false)
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null)
   const [similarMatch, setSimilarMatch] = React.useState<ProjectMatch | null>(null)
 
-  const { stages, applyEvent, clear: clearLogs } = useStreamLogs()
-  const abortRef = React.useRef<AbortController | null>(null)
-
-  const handleCancel = React.useCallback(() => {
-    abortRef.current?.abort()
-  }, [])
-
-  const executeGeneration = async (targetProjectId?: string) => {
-    if (!prompt.trim() || generating) return
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
-
+  const executeBackgroundGeneration = async (targetProjectId?: string) => {
+    if (!prompt.trim() || submitting) return
     setSimilarMatch(null)
-    setGenerating(true)
+    setSubmitting(true)
     setErrorMsg(null)
-    clearLogs()
 
     try {
-      const payload = {
-        prompt: prompt.trim(),
-        scale_overrides: useScaleOverrides ? scaleForm : null,
-      }
-      const ws = targetProjectId
-        ? await regenerateProjectStream(
-            targetProjectId,
-            payload,
-            (evt) => applyEvent(evt),
-            controller.signal
-          )
-        : await generateProjectStream(payload, (evt) => applyEvent(evt), controller.signal)
+      const started = targetProjectId
+        ? await enqueueProjectRun(targetProjectId, {
+            kind: "regenerate",
+            prompt: prompt.trim(),
+            scale_overrides: useScaleOverrides ? scaleForm : null,
+          })
+        : await enqueueGenerateRun({
+            prompt: prompt.trim(),
+            scale_overrides: useScaleOverrides ? scaleForm : null,
+          })
       try {
         window.sessionStorage.removeItem(DRAFT_PROMPT_KEY)
       } catch {
         // ignore
       }
-      navigate(`/projects/${ws.project.id}`)
+      showToast("Run queued — opening workspace")
+      navigate(`/projects/${started.project.id}`)
     } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        setErrorMsg("Generation cancelled.")
-      } else {
-        setErrorMsg(err instanceof Error ? err.message : "Failed to generate architecture")
-      }
+      setErrorMsg(err instanceof Error ? err.message : "Failed to start architecture run")
     } finally {
-      if (abortRef.current === controller) {
-        abortRef.current = null
-      }
-      setGenerating(false)
+      setSubmitting(false)
     }
   }
 
-  const checkMatchesAndGenerate = async () => {
-    if (!prompt.trim() || generating) return
+  const checkMatchesAndGenerate = async (promptText: string) => {
+    if (!promptText.trim() || submitting) return
     try {
-      const matches = await matchProjects(prompt.trim())
+      const matches = await matchProjects(promptText.trim())
       if (matches.length > 0) {
         setSimilarMatch(matches[0])
         return
       }
     } catch {
-      // If match endpoint fails, proceed directly to generation
+      // Proceed if match fails
     }
-    await executeGeneration()
-  }
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    await checkMatchesAndGenerate()
+    await executeBackgroundGeneration()
   }
 
   return (
@@ -153,149 +125,122 @@ export function NewProjectPage() {
           </CardTitle>
         </CardHeader>
 
-        <CardContent>
-          <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
-            <div className="flex flex-wrap gap-1.5">
-              {EXAMPLE_PROMPTS.map((preset) => (
-                <Button
-                  key={preset.title}
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  onClick={() => setPrompt(preset.prompt)}
-                >
-                  {preset.title}
-                </Button>
-              ))}
-            </div>
+        <CardContent className="space-y-4">
+          <PromptComposer
+            value={prompt}
+            onChange={setPrompt}
+            onSubmit={checkMatchesAndGenerate}
+            disabled={submitting}
+            ariaLabel="Requirements & Scale Numbers"
+            submitLabel={submitting ? "Queuing..." : "Generate Architecture"}
+            placeholder="Describe the application you want to design (numbers are optional—ArchAgent estimates operations and concurrency)..."
+            suggestions={EXAMPLE_PROMPTS.map((p) => p.title)}
+            onSelectSuggestion={(title) => {
+              const found = EXAMPLE_PROMPTS.find((p) => p.title === title)
+              if (found) setPrompt(found.prompt)
+            }}
+            minRows={5}
+            footerLeft={<span>Runs in the background; you can leave or refresh anytime.</span>}
+          />
 
-            <div className="space-y-1.5">
-              <Label htmlFor="requirements-prompt">Requirements &amp; Scale Numbers (Optional)</Label>
-              <Textarea
-                id="requirements-prompt"
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                rows={5}
-                placeholder="Describe the application you want to design (numbers are optional—ArchAgent will estimate operations and scale for you)..."
-                className="resize-y text-sm"
-              />
-            </div>
+          <div className="rounded-lg border bg-muted/20">
+            <button
+              type="button"
+              aria-expanded={showScale}
+              onClick={() => setShowScale((s) => !s)}
+              className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium hover:bg-muted/40"
+            >
+              <span className="flex items-center gap-1.5">
+                {showScale ? (
+                  <ChevronDown className="size-3.5" />
+                ) : (
+                  <ChevronRight className="size-3.5" />
+                )}
+                <SlidersHorizontal className="size-3.5" />
+                Optional Scale Overrides
+              </span>
+              <span className="text-muted-foreground">
+                {useScaleOverrides ? "Active" : "Auto-estimated from operations"}
+              </span>
+            </button>
 
-            <div className="rounded-lg border bg-muted/20">
-              <button
-                type="button"
-                aria-expanded={showScale}
-                onClick={() => setShowScale((s) => !s)}
-                className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium hover:bg-muted/40"
-              >
-                <span className="flex items-center gap-1.5">
-                  {showScale ? (
-                    <ChevronDown className="size-3.5" />
-                  ) : (
-                    <ChevronRight className="size-3.5" />
-                  )}
-                  <SlidersHorizontal className="size-3.5" />
-                  Optional Scale Overrides
-                </span>
-                <span className="text-muted-foreground">
-                  {useScaleOverrides ? "Active" : "Auto-estimated from operations"}
-                </span>
-              </button>
+            {showScale ? (
+              <div className="space-y-3 border-t p-3">
+                <label className="flex items-center gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={useScaleOverrides}
+                    onChange={(e) => setUseScaleOverrides(e.target.checked)}
+                  />
+                  Override estimated scale numbers with the values below
+                </label>
 
-              {showScale ? (
-                <div className="space-y-3 border-t p-3">
-                  <label className="flex items-center gap-2 text-xs">
-                    <input
-                      type="checkbox"
-                      checked={useScaleOverrides}
-                      onChange={(e) => setUseScaleOverrides(e.target.checked)}
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  <div>
+                    <Label htmlFor="scale-dau" className="text-xs">
+                      DAU
+                    </Label>
+                    <Input
+                      id="scale-dau"
+                      type="number"
+                      value={scaleForm.dau}
+                      onChange={(e) =>
+                        setScaleForm((s) => ({ ...s, dau: Number(e.target.value) || 1 }))
+                      }
+                      className="h-8 text-xs"
                     />
-                    Override estimated scale numbers with the values below
-                  </label>
-
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                    <div>
-                      <Label htmlFor="scale-dau" className="text-xs">
-                        DAU
-                      </Label>
-                      <Input
-                        id="scale-dau"
-                        type="number"
-                        value={scaleForm.dau}
-                        onChange={(e) =>
-                          setScaleForm((s) => ({ ...s, dau: Number(e.target.value) || 1 }))
-                        }
-                        className="h-8 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <Label htmlFor="scale-retention" className="text-xs">
-                        Retention (yrs)
-                      </Label>
-                      <Input
-                        id="scale-retention"
-                        type="number"
-                        value={scaleForm.retention_years}
-                        onChange={(e) =>
-                          setScaleForm((s) => ({
-                            ...s,
-                            retention_years: Number(e.target.value) || 1,
-                          }))
-                        }
-                        className="h-8 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <Label htmlFor="scale-p99" className="text-xs">
-                        p99 Latency (ms)
-                      </Label>
-                      <Input
-                        id="scale-p99"
-                        type="number"
-                        value={scaleForm.p99_latency_ms}
-                        onChange={(e) =>
-                          setScaleForm((s) => ({
-                            ...s,
-                            p99_latency_ms: Number(e.target.value) || 10,
-                          }))
-                        }
-                        className="h-8 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <Label htmlFor="scale-sla" className="text-xs">
-                        Availability SLA
-                      </Label>
-                      <Input
-                        id="scale-sla"
-                        value={scaleForm.availability_sla}
-                        onChange={(e) =>
-                          setScaleForm((s) => ({ ...s, availability_sla: e.target.value }))
-                        }
-                        className="h-8 text-xs"
-                      />
-                    </div>
+                  </div>
+                  <div>
+                    <Label htmlFor="scale-retention" className="text-xs">
+                      Retention (yrs)
+                    </Label>
+                    <Input
+                      id="scale-retention"
+                      type="number"
+                      value={scaleForm.retention_years}
+                      onChange={(e) =>
+                        setScaleForm((s) => ({
+                          ...s,
+                          retention_years: Number(e.target.value) || 1,
+                        }))
+                      }
+                      className="h-8 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="scale-p99" className="text-xs">
+                      p99 Latency (ms)
+                    </Label>
+                    <Input
+                      id="scale-p99"
+                      type="number"
+                      value={scaleForm.p99_latency_ms}
+                      onChange={(e) =>
+                        setScaleForm((s) => ({
+                          ...s,
+                          p99_latency_ms: Number(e.target.value) || 10,
+                        }))
+                      }
+                      className="h-8 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="scale-sla" className="text-xs">
+                      Availability SLA
+                    </Label>
+                    <Input
+                      id="scale-sla"
+                      value={scaleForm.availability_sla}
+                      onChange={(e) =>
+                        setScaleForm((s) => ({ ...s, availability_sla: e.target.value }))
+                      }
+                      className="h-8 text-xs"
+                    />
                   </div>
                 </div>
-              ) : null}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <Button type="submit" disabled={generating || !prompt.trim()}>
-                {generating ? (
-                  <>
-                    <Spinner className="size-4" />
-                    Generating...
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="size-4" />
-                    Generate Architecture
-                  </>
-                )}
-              </Button>
-            </div>
-          </form>
+              </div>
+            ) : null}
+          </div>
         </CardContent>
       </Card>
 
@@ -305,19 +250,16 @@ export function NewProjectPage() {
             <AlertCircle className="size-4 shrink-0" />
             <span>{errorMsg}</span>
           </div>
-          <Button type="button" size="xs" variant="outline" onClick={() => void executeGeneration()}>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() => void executeBackgroundGeneration()}
+          >
             Retry
           </Button>
         </div>
       ) : null}
-
-      <StreamLogPanel
-        stages={stages}
-        isStreaming={generating}
-        onCancel={handleCancel}
-        onClear={clearLogs}
-        onCopy={() => showToast("Copied stream logs")}
-      />
 
       <Dialog
         open={similarMatch !== null}
@@ -340,14 +282,14 @@ export function NewProjectPage() {
             <Button
               type="button"
               variant="outline"
-              onClick={() => void executeGeneration()}
+              onClick={() => void executeBackgroundGeneration()}
             >
               Create a separate project
             </Button>
             <Button
               type="button"
               onClick={() =>
-                similarMatch && void executeGeneration(similarMatch.project.id)
+                similarMatch && void executeBackgroundGeneration(similarMatch.project.id)
               }
             >
               Add as a new version of {similarMatch?.project.title}

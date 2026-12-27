@@ -18,7 +18,7 @@ export function useProjectWorkspace(projectId: string | undefined, versionParam:
     ) => {
       setWorkspaceState((prev) => {
         const next = typeof updater === "function" ? updater(prev) : updater
-        if (next) {
+        if (next && next.version) {
           loadedVersionRef.current = {
             projectId: next.project.id,
             versionNum: next.version.version_num,
@@ -49,10 +49,12 @@ export function useProjectWorkspace(projectId: string | undefined, versionParam:
           Number.isInteger(parsedVersion) && parsedVersion > 0
             ? await getProjectVersion(projectId, parsedVersion)
             : await getProject(projectId)
-        loadedVersionRef.current = {
-          projectId: data.project.id,
-          versionNum: data.version.version_num,
-        }
+        loadedVersionRef.current = data.version
+          ? {
+              projectId: data.project.id,
+              versionNum: data.version.version_num,
+            }
+          : null
         setWorkspaceState(data)
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to load project")

@@ -3,20 +3,23 @@ import * as React from "react"
 import type { StageLog, StreamEvent } from "@/types/arch"
 
 export function reduceStreamEvent(prev: StageLog[], evt: StreamEvent): StageLog[] {
-  if (evt.type === "complete") {
+  if (evt.type === "complete" || evt.type === "plan" || evt.type === "review_unresolved") {
     return prev
   }
 
   const nowMs = Date.parse(evt.timestamp) || Date.now()
 
   if (evt.type === "error") {
-    const idx = prev.findIndex((s) => s.stage === evt.stage && s.status !== "done")
+    const idx = prev.findIndex(
+      (s) => (s.stage === evt.stage || s.agent === evt.agent) && s.status !== "done"
+    )
     if (idx === -1) {
       return [
         ...prev,
         {
           id: `${evt.stage}-${prev.length}`,
           stage: evt.stage,
+          agent: evt.agent ?? undefined,
           status: "error",
           startedAtMs: nowMs,
           endedAtMs: nowMs,
@@ -44,12 +47,17 @@ export function reduceStreamEvent(prev: StageLog[], evt: StreamEvent): StageLog[
     )
   }
 
-  const existingIdx = prev.findLastIndex((s) => s.stage === evt.stage)
+  const existingIdx = prev.findLastIndex(
+    (s) => s.stage === evt.stage && (!evt.agent || !s.agent || s.agent === evt.agent)
+  )
 
   if (evt.type === "stage_start") {
     const nextStage: StageLog = {
       id: `${evt.stage}-${prev.length}`,
       stage: evt.stage,
+      agent: evt.agent ?? undefined,
+      model: evt.model,
+      resumed: evt.resumed,
       status: "running",
       startedAtMs: nowMs,
       message: evt.message,
@@ -77,14 +85,22 @@ export function reduceStreamEvent(prev: StageLog[], evt: StreamEvent): StageLog[
       }
     }
 
-    if (evt.type === "token") {
+    if (evt.type === "token" || evt.type === "thinking") {
       const text = evt.text ?? ""
       const hasAttempt = stageLog.attempts.some((a) => a.attempt === evt.attempt)
       const attempts = hasAttempt
-        ? stageLog.attempts.map((a) =>
-            a.attempt === evt.attempt ? { ...a, rawOutput: a.rawOutput + text } : a
-          )
-        : [...stageLog.attempts, { attempt: evt.attempt, rawOutput: text, status: "running" as const }]
+        ? stageLog.attempts.map((a) => {
+            if (a.attempt !== evt.attempt) return a
+            return evt.type === "thinking"
+              ? { ...a, thinkingOutput: (a.thinkingOutput ?? "") + text }
+              : { ...a, rawOutput: a.rawOutput + text }
+          })
+        : [
+            ...stageLog.attempts,
+            evt.type === "thinking"
+              ? { attempt: evt.attempt, rawOutput: "", thinkingOutput: text, status: "running" as const }
+              : { attempt: evt.attempt, rawOutput: text, status: "running" as const },
+          ]
       return { ...stageLog, attempts }
     }
 
@@ -104,6 +120,7 @@ export function reduceStreamEvent(prev: StageLog[], evt: StreamEvent): StageLog[
       return {
         ...stageLog,
         status: "done",
+        resumed: evt.resumed ?? stageLog.resumed,
         endedAtMs: nowMs,
         durationMs: evt.duration_ms,
         promptTokens: evt.prompt_tokens,
@@ -119,7 +136,7 @@ export function reduceStreamEvent(prev: StageLog[], evt: StreamEvent): StageLog[
 export function formatLogsAsText(stages: StageLog[]): string {
   return stages
     .map((stage) => {
-      const header = `[${stage.stage.toUpperCase()}] status=${stage.status}${
+      const header = `[${(stage.agent || stage.stage).toUpperCase()}] status=${stage.status}${
         stage.durationMs !== undefined ? ` duration=${stage.durationMs}ms` : ""
       }${
         stage.promptTokens !== undefined || stage.outputTokens !== undefined
@@ -128,6 +145,7 @@ export function formatLogsAsText(stages: StageLog[]): string {
       }`
       const attemptLines = stage.attempts.map((att) => {
         const parts = [`  -- Attempt ${att.attempt} (${att.status}) --`]
+        if (att.thinkingOutput) parts.push(`  Thinking: ${att.thinkingOutput}`)
         if (att.rawOutput) parts.push(att.rawOutput)
         if (att.validationError) parts.push(`  Validation Error: ${att.validationError}`)
         return parts.join("\n")
@@ -139,14 +157,37 @@ export function formatLogsAsText(stages: StageLog[]): string {
 
 export function useStreamLogs() {
   const [stages, setStages] = React.useState<StageLog[]>([])
+  const [planSteps, setPlanSteps] = React.useState<string[]>([])
+  const [affectedAgents, setAffectedAgents] = React.useState<string[]>([])
+  const [reviewFindings, setReviewFindings] = React.useState<string[]>([])
 
   const applyEvent = React.useCallback((evt: StreamEvent) => {
+    if (evt.type === "plan") {
+      setPlanSteps(evt.plan_steps ?? [])
+      setAffectedAgents(evt.affected_agents ?? [])
+      return
+    }
+    if (evt.type === "review_unresolved") {
+      setReviewFindings(evt.findings ?? [])
+      return
+    }
     setStages((prev) => reduceStreamEvent(prev, evt))
   }, [])
 
   const clear = React.useCallback(() => {
     setStages([])
+    setPlanSteps([])
+    setAffectedAgents([])
+    setReviewFindings([])
   }, [])
 
-  return { stages, applyEvent, clear }
+  return {
+    stages,
+    setStages,
+    planSteps,
+    affectedAgents,
+    reviewFindings,
+    applyEvent,
+    clear,
+  }
 }

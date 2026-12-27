@@ -1,6 +1,7 @@
 import * as React from "react"
-import { GitCompare, History, RotateCcw } from "lucide-react"
+import { GitCompare, History } from "lucide-react"
 
+import { CheckpointHistory } from "@/components/ai/CheckpointHistory"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -55,24 +56,16 @@ export function VersionTimelineDrawer({
     }
   }, [versions])
 
-  const idToNum = React.useMemo(() => {
-    const map: Record<string, number> = {}
-    for (const v of versions) {
-      map[v.id] = v.version_num
-    }
-    return map
-  }, [versions])
-
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <History className="size-4" />
-            Version Timeline
+            Version Checkpoints &amp; Compare
           </DialogTitle>
           <DialogDescription>
-            Compare any two versions or restore an earlier snapshot as a new version.
+            Compare any two versions or restore an earlier checkpoint as a new version.
           </DialogDescription>
         </DialogHeader>
 
@@ -174,59 +167,16 @@ export function VersionTimelineDrawer({
           </div>
         ) : null}
 
-        <div className="space-y-2">
-          {[...versions].reverse().map((v) => {
-            const parentNum = v.parent_version_id ? idToNum[v.parent_version_id] : undefined
-            const isActive = v.version_num === activeVersionNum
-            return (
-              <div
-                key={v.id}
-                className="flex flex-col gap-2 rounded-lg border p-3 sm:flex-row sm:items-center sm:justify-between"
-              >
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Badge variant={isActive ? "default" : "secondary"}>v{v.version_num}</Badge>
-                    {parentNum !== undefined ? (
-                      <Badge variant="outline" className="text-[11px]">
-                        from v{parentNum}
-                      </Badge>
-                    ) : null}
-                    <span className="text-xs font-medium">{v.change_summary}</span>
-                  </div>
-                  {v.user_prompt ? (
-                    <p className="text-xs text-muted-foreground">{v.user_prompt}</p>
-                  ) : null}
-                </div>
-
-                <div className="flex shrink-0 items-center gap-2">
-                  {!isActive ? (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      onClick={() => {
-                        onSelectVersion(v.version_num)
-                        onOpenChange(false)
-                      }}
-                    >
-                      View
-                    </Button>
-                  ) : null}
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="secondary"
-                    disabled={busy}
-                    onClick={() => void onRestoreVersion(v.version_num)}
-                  >
-                    <RotateCcw className="size-3" />
-                    Restore
-                  </Button>
-                </div>
-              </div>
-            )
-          })}
-        </div>
+        <CheckpointHistory
+          versions={versions}
+          activeVersionNum={activeVersionNum}
+          busy={busy}
+          onSelectVersion={(num) => {
+            onSelectVersion(num)
+            onOpenChange(false)
+          }}
+          onRestoreVersion={onRestoreVersion}
+        />
       </DialogContent>
     </Dialog>
   )

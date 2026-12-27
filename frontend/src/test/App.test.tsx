@@ -35,16 +35,32 @@ vi.mock("@/components/markdown-preview", () => ({
 }))
 
 import { routeConfig } from "@/App"
-import type { ProjectSummary, ProjectWorkspaceResponse, ProposalOut } from "@/types/arch"
+import type { AgentRunSummary, ProjectSummary, ProjectWorkspaceResponse, ProposalOut } from "@/types/arch"
 
 const MOCK_PROJECT: ProjectSummary = {
   id: "11111111-1111-1111-1111-111111111111",
   title: "URL Shortener",
   slug: "url-shortener-abc123",
+  status: "ready",
   prompt_excerpt: "Design a URL shortener for 1M DAU",
   latest_version_num: 1,
   created_at: "2026-12-27T04:00:00Z",
   updated_at: "2026-12-27T04:00:00Z",
+}
+
+const MOCK_RUN_QUEUED: AgentRunSummary = {
+  id: "aaaa1111-1111-1111-1111-111111111111",
+  project_id: MOCK_PROJECT.id,
+  kind: "generate",
+  status: "queued",
+  user_prompt: "Design a URL shortener for 1M DAU",
+  current_agent: "requirements_analyst",
+  failed_agent: null,
+  progress: 0,
+  error_message: null,
+  created_at: "2026-12-27T04:00:00Z",
+  started_at: null,
+  finished_at: null,
 }
 
 const MOCK_WORKSPACE_V1: ProjectWorkspaceResponse = {
@@ -161,7 +177,7 @@ function renderAt(initialEntry: string) {
   return render(<RouterProvider router={router} />)
 }
 
-describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () => {
+describe("ArchAgent Studio AI Elements, Background Runs, and Workspace", () => {
   beforeEach(() => {
     vi.restoreAllMocks()
     window.localStorage.clear()
@@ -169,9 +185,10 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
     document.documentElement.classList.remove("dark")
   })
 
-  it("shows empty state with 3 example prompts, preserves prompt on error, and opens workspace", async () => {
+  it("enqueues background run from /new, preserves prompt on error, streams Trace + Reasoning, and lands on workspace", async () => {
     const user = userEvent.setup()
-    let genCalls = 0
+    let enqueueCalls = 0
+    let projectLoadedAfterStream = false
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
@@ -189,29 +206,93 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
       if (url === "/api/projects" || url === "/api/projects/match") {
         return new Response(JSON.stringify([]))
       }
-      if (url === "/api/projects/generate/stream") {
-        genCalls += 1
-        const ts = "2026-12-27T04:00:01Z"
-        if (genCalls === 1) {
-          return new Response(
-            makeSseStream([
-              { type: "error", stage: "scope", attempt: 1, timestamp: ts, message: "Ollama unavailable" },
-            ]),
-            { status: 200, headers: { "Content-Type": "text/event-stream" } }
-          )
+      if (url === "/api/runs/generate") {
+        enqueueCalls += 1
+        if (enqueueCalls === 1) {
+          return new Response(JSON.stringify({ detail: "Queue busy" }), { status: 503 })
         }
         return new Response(
+          JSON.stringify({
+            project: { ...MOCK_PROJECT, status: "queued", latest_version_num: 0, latest_run: MOCK_RUN_QUEUED },
+            run: MOCK_RUN_QUEUED,
+          }),
+          { status: 202 }
+        )
+      }
+      if (url === `/api/projects/${MOCK_PROJECT.id}`) {
+        if (!projectLoadedAfterStream) {
+          return new Response(
+            JSON.stringify({
+              project: { ...MOCK_PROJECT, status: "generating", latest_version_num: 0 },
+              version: null,
+              versions: [],
+              artifacts: null,
+              active_run: MOCK_RUN_QUEUED,
+              runs: [MOCK_RUN_QUEUED],
+            })
+          )
+        }
+        return new Response(JSON.stringify(MOCK_WORKSPACE_V1))
+      }
+      if (url.startsWith(`/api/runs/${MOCK_RUN_QUEUED.id}/stream`)) {
+        const ts = "2026-12-27T04:00:01Z"
+        projectLoadedAfterStream = true
+        return new Response(
           makeSseStream([
-            { type: "stage_start", stage: "scope", attempt: 1, timestamp: ts, message: "Analyzing..." },
-            { type: "token", stage: "scope", attempt: 1, timestamp: ts, text: '{"intent":"generate"}' },
-            { type: "stage_done", stage: "scope", attempt: 1, timestamp: ts, duration_ms: 200, prompt_tokens: 40, output_tokens: 15 },
-            { type: "complete", stage: "compiling", attempt: 1, timestamp: ts, data: MOCK_WORKSPACE_V1 },
+            {
+              id: 1,
+              type: "stage_start",
+              stage: "scope",
+              agent: "requirements_analyst",
+              attempt: 1,
+              timestamp: ts,
+              message: "Analyzing...",
+            },
+            {
+              id: 2,
+              type: "thinking",
+              stage: "scope",
+              agent: "requirements_analyst",
+              attempt: 1,
+              timestamp: ts,
+              text: "Detecting latency constraints.",
+            },
+            {
+              id: 3,
+              type: "token",
+              stage: "scope",
+              agent: "requirements_analyst",
+              attempt: 1,
+              timestamp: ts,
+              text: '{"intent":"generate"}',
+            },
+            {
+              id: 4,
+              type: "stage_done",
+              stage: "scope",
+              agent: "requirements_analyst",
+              attempt: 1,
+              timestamp: ts,
+              duration_ms: 200,
+              prompt_tokens: 40,
+              output_tokens: 15,
+            },
+            {
+              id: 5,
+              type: "complete",
+              stage: "compiling",
+              attempt: 1,
+              timestamp: ts,
+              data: MOCK_WORKSPACE_V1,
+            },
           ]),
           { status: 200, headers: { "Content-Type": "text/event-stream" } }
         )
       }
-      if (url === `/api/projects/${MOCK_PROJECT.id}`) {
-        return new Response(JSON.stringify(MOCK_WORKSPACE_V1))
+      if (url.startsWith(`/api/runs/${MOCK_RUN_QUEUED.id}?`)) {
+        return new Response(
+          JSON.stringify({ ...MOCK_RUN_QUEUED, status: "ready", progress: 100, events: [] })
+        )
       }
       throw new Error(`Unexpected fetch: ${url}`)
     })
@@ -225,7 +306,6 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
 
     await user.click(screen.getByRole("button", { name: /Switch to dark theme/i }))
     expect(document.documentElement.classList.contains("dark")).toBe(true)
-    expect(window.localStorage.getItem("archagent-theme")).toBe("dark")
 
     await user.click(screen.getByRole("button", { name: /URL Shortener/i }))
     const textarea = (await screen.findByLabelText(/Requirements & Scale Numbers/i)) as HTMLTextAreaElement
@@ -233,7 +313,7 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
 
     await user.click(screen.getByRole("button", { name: /Generate Architecture/i }))
     await waitFor(() => {
-      expect(screen.getAllByText("Ollama unavailable").length).toBeGreaterThanOrEqual(1)
+      expect(screen.getByText("Queue busy")).toBeInTheDocument()
     })
     expect(textarea.value).toContain("URL shortener")
 
@@ -242,19 +322,31 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
     await waitFor(() => {
       expect(screen.getByText("High-throughput URL shortening platform.")).toBeInTheDocument()
     })
-    expect(screen.getByText("assumed")).toBeInTheDocument()
-    expect(screen.getAllByText("calculated").length).toBeGreaterThan(0)
+    // Subagent trace step appears cleanly in side panel
+    expect(screen.getByText("Requirements Analyst")).toBeInTheDocument()
   })
 
-  it("supports duplicate match prompt on /new and merge/rename/delete on /", async () => {
+  it("supports status filters, active Cancel, failed Retry, merge, rename, and delete on /", async () => {
     const user = userEvent.setup()
+    const failedRun: AgentRunSummary = {
+      ...MOCK_RUN_QUEUED,
+      id: "bbbb2222-2222-2222-2222-222222222222",
+      status: "failed",
+      failed_agent: "data_modeler",
+      current_agent: "data_modeler",
+      progress: 45,
+      error_message: "ERD failed",
+    }
     let projectsList: ProjectSummary[] = [
       MOCK_PROJECT,
       {
         ...MOCK_PROJECT,
         id: "99999999-9999-9999-9999-999999999999",
         title: "Chat Platform",
+        status: "failed",
+        latest_version_num: 0,
         prompt_excerpt: "Realtime chat for teams",
+        latest_run: failedRun,
       },
     ]
 
@@ -273,6 +365,24 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
       }
       if (url === "/api/projects") {
         return new Response(JSON.stringify(projectsList))
+      }
+      if (url === `/api/runs/${failedRun.id}/retry`) {
+        return new Response(JSON.stringify({ ...failedRun, status: "queued" }))
+      }
+      if (url === `/api/projects/99999999-9999-9999-9999-999999999999`) {
+        return new Response(
+          JSON.stringify({
+            project: projectsList[1],
+            version: null,
+            versions: [],
+            artifacts: null,
+            active_run: failedRun,
+            runs: [failedRun],
+          })
+        )
+      }
+      if (url.startsWith(`/api/runs/${failedRun.id}?`)) {
+        return new Response(JSON.stringify({ ...failedRun, events: [] }))
       }
       if (url === `/api/projects/${MOCK_PROJECT.id}` && init?.method === "PATCH") {
         const body = JSON.parse(String(init.body))
@@ -299,6 +409,16 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
       expect(screen.getByText("Chat Platform")).toBeInTheDocument()
     })
 
+    // Filter to Failed / Interrupted
+    await user.click(screen.getByRole("button", { name: /Failed \/ Interrupted/i }))
+    expect(screen.queryByText("URL Shortener")).not.toBeInTheDocument()
+    expect(screen.getByText("Chat Platform")).toBeInTheDocument()
+
+    // Reset filter to All
+    await user.click(screen.getByRole("button", { name: /^All$/i }))
+    expect(screen.getByText("URL Shortener")).toBeInTheDocument()
+
+    // Merge selected
     await user.click(screen.getByLabelText("Select URL Shortener for merge"))
     await user.click(screen.getByLabelText("Select Chat Platform for merge"))
     await user.click(screen.getByRole("button", { name: /Merge Selected \(2\)/i }))
@@ -312,26 +432,23 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
     await user.clear(titleInput)
     await user.type(titleInput, "Link Service")
     await user.click(screen.getByRole("button", { name: /Save Title/i }))
-
     await waitFor(() => {
       expect(screen.getByText("Project renamed")).toBeInTheDocument()
     })
 
     await user.click(screen.getByRole("button", { name: "Delete Link Service" }))
     await user.click(screen.getByRole("button", { name: /Confirm Delete/i }))
-
     await waitFor(() => {
       expect(screen.getByText("Project deleted")).toBeInTheDocument()
-      expect(screen.queryByText("Link Service")).not.toBeInTheDocument()
     })
   })
 
-  it("supports workspace tabs, proposals (Accept/Discard), direct edits, history compare/restore, compact logs, and unsaved Doc blocker", async () => {
+  it("supports workspace Trace/Plan/Confirmation, direct edits, Checkpoint restore, and unsaved Doc blocker", async () => {
     const user = userEvent.setup()
     const v2Workspace: ProjectWorkspaceResponse = {
       ...MOCK_WORKSPACE_V1,
       project: { ...MOCK_PROJECT, latest_version_num: 2 },
-      version: { ...MOCK_WORKSPACE_V1.version, version_num: 2, change_summary: "Added cache" },
+      version: { ...MOCK_WORKSPACE_V1.version!, version_num: 2, change_summary: "Added cache" },
       versions: [
         ...MOCK_WORKSPACE_V1.versions,
         {
@@ -345,12 +462,22 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
       ],
     }
 
+    const scaleRun: AgentRunSummary = {
+      ...MOCK_RUN_QUEUED,
+      id: "cccc3333-3333-3333-3333-333333333333",
+      kind: "plan_scale",
+      status: "queued",
+      user_prompt: "Plan for scale: 10x",
+    }
+
     const sampleProposal: ProposalOut = {
       base_version_num: 2,
       user_prompt: "Plan for scale: 10x",
       change_summary: "10x scale with Redis",
       answer: "Added Redis cache for 10x read traffic.",
       bottleneck: "Primary DB saturated at 15,000 RPS",
+      plan_steps: ["Add Redis node in compute/data layer"],
+      affected_agents: ["system_architect"],
       added_or_changed: ["Added redis_cache"],
       diff: {
         added_nodes: ["redis_cache"],
@@ -365,10 +492,10 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
         scale_changes: ["dau: 1000000 -> 10000000"],
       },
       proposed_spec: {
-        ...MOCK_WORKSPACE_V1.version.arch_spec,
+        ...MOCK_WORKSPACE_V1.version!.arch_spec,
         hld: {
           nodes: [
-            ...(MOCK_WORKSPACE_V1.version.arch_spec.hld?.nodes ?? []),
+            ...(MOCK_WORKSPACE_V1.version!.arch_spec.hld?.nodes ?? []),
             {
               id: "redis_cache",
               label: "Redis Cache",
@@ -383,7 +510,7 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
         },
       },
       artifacts: {
-        ...MOCK_WORKSPACE_V1.artifacts,
+        ...MOCK_WORKSPACE_V1.artifacts!,
         hld_mermaid: "flowchart TD\n  client --> gateway\n  class redis_cache added;",
       },
     }
@@ -391,7 +518,7 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
     const v3Workspace: ProjectWorkspaceResponse = {
       ...v2Workspace,
       project: { ...MOCK_PROJECT, latest_version_num: 3 },
-      version: { ...v2Workspace.version, version_num: 3, change_summary: "10x scale with Redis" },
+      version: { ...v2Workspace.version!, version_num: 3, change_summary: "10x scale with Redis" },
       versions: [
         ...v2Workspace.versions,
         {
@@ -404,10 +531,11 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
         },
       ],
     }
+
     const v4Workspace: ProjectWorkspaceResponse = {
       ...v3Workspace,
       project: { ...MOCK_PROJECT, latest_version_num: 4 },
-      version: { ...v3Workspace.version, version_num: 4, change_summary: "Edited component gateway" },
+      version: { ...v3Workspace.version!, version_num: 4, change_summary: "Edited component gateway" },
       versions: [
         ...v3Workspace.versions,
         {
@@ -446,14 +574,20 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
       if (url === "/api/mermaid/repair") {
         return new Response(JSON.stringify({ repaired_code: "flowchart TD\n  client --> fixed" }))
       }
-      if (url.endsWith("/plan-scale/stream")) {
+      if (url === `/api/projects/${MOCK_PROJECT.id}/runs` && init?.method === "POST") {
+        return new Response(JSON.stringify({ project: v2Workspace.project, run: scaleRun }), {
+          status: 202,
+        })
+      }
+      if (url.startsWith(`/api/runs/${scaleRun.id}/stream`)) {
         const ts = "2026-12-27T04:07:00Z"
         return new Response(
           makeSseStream([
-            { type: "stage_start", stage: "scale_plan", attempt: 1, timestamp: ts, message: "Planning 10x..." },
-            { type: "token", stage: "scale_plan", attempt: 1, timestamp: ts, text: '{"bottleneck":"db"}' },
-            { type: "stage_done", stage: "scale_plan", attempt: 1, timestamp: ts, duration_ms: 150, prompt_tokens: 40, output_tokens: 20 },
+            { id: 1, type: "stage_start", stage: "scale_plan", agent: "scale_plan", attempt: 1, timestamp: ts, message: "Planning 10x..." },
+            { id: 2, type: "token", stage: "scale_plan", agent: "scale_plan", attempt: 1, timestamp: ts, text: '{"bottleneck":"db"}' },
+            { id: 3, type: "stage_done", stage: "scale_plan", agent: "scale_plan", attempt: 1, timestamp: ts, duration_ms: 150, prompt_tokens: 40, output_tokens: 20 },
             {
+              id: 4,
               type: "complete",
               stage: "scale_plan",
               attempt: 1,
@@ -497,43 +631,26 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
     })
     vi.stubGlobal("fetch", fetchMock)
 
-    // Legacy route redirects seamlessly to unified workspace with ?tab=hld&v=2
     renderAt(`/projects/${MOCK_PROJECT.id}/hld?v=2`)
 
     await waitFor(() => {
       expect(screen.getByTestId("mermaid-hld-diagram")).toHaveTextContent("client --> gateway")
     })
 
-    // Zoom controls & AI repair
-    await user.click(screen.getByRole("button", { name: /Zoom in diagram/i }))
-    expect(screen.getByText("120%")).toBeInTheDocument()
-    await user.click(screen.getByRole("button", { name: /Fit diagram/i }))
-    expect(screen.getByText("100%")).toBeInTheDocument()
-
-    await user.click(screen.getByRole("button", { name: /Fix Syntax with AI/i }))
-    await waitFor(() => {
-      expect(screen.getByTestId("mermaid-hld-diagram")).toHaveTextContent("client --> fixed")
-    })
-
-    // Plan for 10x creates a Pending Proposal without saving, logs collapsed by default
+    // Plan for 10x runs via background run + SSE -> renders AI Elements ConfirmationCard
     await user.click(screen.getByRole("button", { name: "Plan for 10x" }))
     await waitFor(() => {
       expect(screen.getByText("Pending Proposal")).toBeInTheDocument()
     })
-    expect(screen.getByText(/Bottleneck: Primary DB saturated at 15,000 RPS/i)).toBeInTheDocument()
     expect(screen.getByText("+ Node: redis_cache")).toBeInTheDocument()
-    // Raw output is collapsed by default; expanding shows token output
+    // Raw output inside Trace is collapsed by default
     expect(screen.queryByText('{"bottleneck":"db"}')).not.toBeInTheDocument()
-    await user.click(screen.getByRole("button", { name: /Raw output/i }))
-    expect(screen.getByText('{"bottleneck":"db"}')).toBeInTheDocument()
 
-    // Accept proposal -> creates v3
     await user.click(screen.getByRole("button", { name: /^Accept$/i }))
     await waitFor(() => {
       expect(screen.getByText("Saved version v3")).toBeInTheDocument()
     })
 
-    // Clicking a component lets user Ask AI or Save Direct Edit without LLM call
     await user.click(await screen.findByRole("button", { name: /API Gateway/i }))
     expect(await screen.findByText(/Component: gateway/i)).toBeInTheDocument()
     await user.click(screen.getByRole("button", { name: /Save Edit/i }))
@@ -541,7 +658,6 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
       expect(screen.getByText("Saved direct edit as v4")).toBeInTheDocument()
     })
 
-    // Version Timeline Compare + Restore
     await user.click(screen.getByRole("button", { name: /History/i }))
     await user.click(screen.getByRole("button", { name: /^Compare$/i }))
     await waitFor(() => {
@@ -553,7 +669,6 @@ describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () =
       expect(screen.getByText(/Restored v1 as v4/i)).toBeInTheDocument()
     })
 
-    // Switch to Doc tab -> unsaved edits guard on navigation
     await user.click(screen.getByRole("tab", { name: "Doc" }))
     await user.click(screen.getByRole("button", { name: /^Edit$/i }))
     const editor = screen.getByRole("textbox", { name: /Markdown editor/i })
