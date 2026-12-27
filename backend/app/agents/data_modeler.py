@@ -58,5 +58,5 @@ class DataModelerAgent(BaseAgent[DataModelerInput, ERDSpec]):
         self, raw_data: dict[str, Any], payload: DataModelerInput
     ) -> ERDSpec:
         erd = ERDSpec.model_validate(raw_data)
-        validate_erd(erd)
+        validate_erd(erd, operations=payload.operations)
         return erd

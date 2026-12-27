@@ -295,6 +295,9 @@ def test_fault_8_every_write_operation_must_map_to_backing_table():
         ],
     )
     with pytest.raises(SpecValidationError, match="no backing MCQ"):
+        validate_erd(erd, operations=ops)
+
+    with pytest.raises(SpecValidationError, match="no backing MCQ"):
         validate_api(
             api,
             {"api"},

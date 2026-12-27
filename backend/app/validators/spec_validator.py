@@ -10,6 +10,7 @@ from app.schemas.spec import (
     LLDSpec,
     OperationsSpec,
     OperationSpec,
+    TableSpec,
 )
 
 
@@ -201,7 +202,46 @@ def validate_hld(hld: HLDSpec, workload_needs: list[str] | None = None) -> set[s
     return node_ids
 
 
-def validate_erd(erd: ERDSpec) -> set[str]:
+def _table_tokens(table: TableSpec) -> str:
+    return (table.name + " " + " ".join(c.name for c in table.columns)).lower()
+
+
+def _validate_write_op_backing_tables(
+    op: OperationSpec,
+    tables: list[TableSpec],
+    *,
+    available_tables: list[TableSpec] | None = None,
+) -> None:
+    """Verify write operations have backing MCQ/question or test case tables/columns."""
+    combined_tokens = " ".join(_table_tokens(t) for t in tables)
+    op_text = f"{op.id} {op.name} {op.data_type}".lower()
+
+    if "mcq" in op_text or "question" in op_text:
+        mcq_keys = ("mcq", "question", "option", "choice", "answer")
+        if not any(k in combined_tokens for k in mcq_keys):
+            hint = ""
+            if available_tables:
+                matching = [t.name for t in available_tables if any(k in _table_tokens(t) for k in mcq_keys)]
+                if matching:
+                    hint = f" (include one of: {', '.join(matching)})"
+            raise SpecValidationError(
+                f"Write operation '{op.id}' has no backing MCQ/question/answer table or columns{hint}"
+            )
+
+    if "test_case" in op_text or "testcase" in op_text:
+        tc_keys = ("test_case", "testcase", "test", "expected", "input")
+        if not any(k in combined_tokens for k in tc_keys):
+            hint = ""
+            if available_tables:
+                matching = [t.name for t in available_tables if any(k in _table_tokens(t) for k in tc_keys)]
+                if matching:
+                    hint = f" (include one of: {', '.join(matching)})"
+            raise SpecValidationError(
+                f"Write operation '{op.id}' has no backing test case table or columns{hint}"
+            )
+
+
+def validate_erd(erd: ERDSpec, operations: list[OperationSpec] | None = None) -> set[str]:
     if not erd.tables:
         raise SpecValidationError("ERD tables list cannot be empty")
     if len(erd.tables) > MAX_ERD_TABLES:
@@ -257,6 +297,11 @@ def validate_erd(erd: ERDSpec) -> set[str]:
                     raise SpecValidationError(
                         f"ID column '{table.name}.{col.name}' without a declared one-to-one foreign key cannot be UNIQUE"
                     )
+
+    if operations:
+        for op in operations:
+            if op.kind == "write":
+                _validate_write_op_backing_tables(op, erd.tables)
 
     return set(table_cols.keys())
 
@@ -356,21 +401,11 @@ def validate_api(
                 )
             if tables_by_name:
                 touched_tables = [tables_by_name[t] for lst in touched_lists for t in lst if t in tables_by_name]
-                combined_tokens = " ".join(
-                    [t.name.lower() + " " + " ".join(c.name.lower() for c in t.columns) for t in touched_tables]
+                _validate_write_op_backing_tables(
+                    op,
+                    touched_tables,
+                    available_tables=list(erd.tables) if erd is not None else None,
                 )
-                op_text = f"{op.id} {op.name} {op.data_type}".lower()
-                if ("mcq" in op_text or "question" in op_text) and not any(
-                    k in combined_tokens for k in ("mcq", "question", "option", "choice", "answer")
-                ):
-                    raise SpecValidationError(
-                        f"Write operation '{op.id}' has no backing MCQ/question/answer table or columns"
-                    )
-                if "test_case" in op_text or "testcase" in op_text:
-                    if not any(k in combined_tokens for k in ("test_case", "testcase", "test", "expected", "input")):
-                        raise SpecValidationError(
-                            f"Write operation '{op.id}' has no backing test case table or columns"
-                        )
 
 
 def validate_architecture_spec(spec: ArchitectureSpec) -> None:
@@ -378,7 +413,7 @@ def validate_architecture_spec(spec: ArchitectureSpec) -> None:
     if spec.operations:
         validate_operations(spec.operations, actor_shares=spec.actor_shares or None)
     node_ids = validate_hld(spec.hld, workload_needs=list(spec.workload_needs))
-    table_names = validate_erd(spec.erd)
+    table_names = validate_erd(spec.erd, operations=spec.operations or None)
     validate_lld(spec.lld, node_ids)
     valid_ops = {op.id for op in spec.operations} if spec.operations else None
     validate_api(

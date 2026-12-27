@@ -86,7 +86,7 @@ class NarrativeWriterAgent(BaseAgent[NarrativeInput, NarrativeSpec]):
     role_prompt = (
         "You are the System Architect summarizing concrete architectural trade-offs and failure risks with mitigations. "
         "Provide 2-4 detailed trade-offs and 2-4 detailed risks with concrete mitigations. "
-        "Every item must be a full, specific sentence (no placeholders like '...')."
+        "Every item must be a full, specific 15-30 word engineering sentence naming real system components; never output placeholders or ellipses."
     )
 
     def start_message(self, payload: NarrativeInput) -> str:
