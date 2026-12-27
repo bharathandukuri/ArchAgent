@@ -20,12 +20,7 @@ export interface AssumptionsTableProps {
   }) => Promise<void>
 }
 
-export function AssumptionsTable({
-  scale,
-  operations,
-  saving,
-  onSave,
-}: AssumptionsTableProps) {
+export function AssumptionsTable({ scale, operations, saving, onSave }: AssumptionsTableProps) {
   const [dau, setDau] = React.useState(scale.dau)
   const [retention, setRetention] = React.useState(scale.retention_years)
   const [p99, setP99] = React.useState(scale.p99_latency_ms)
@@ -52,14 +47,8 @@ export function AssumptionsTable({
     return { avgRps, peakRps, dailyGb }
   }, [opsDraft, dau, scale])
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    await onSave({
-      dau: Math.max(1, dau),
-      operations: opsDraft,
-      retention_years: Math.max(1, retention),
-      p99_latency_ms: Math.max(1, p99),
-    })
+  const updateOp = (idx: number, patch: Partial<OperationSpec>) => {
+    setOpsDraft((prev) => prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)))
   }
 
   return (
@@ -71,7 +60,18 @@ export function AssumptionsTable({
         </CardTitle>
       </CardHeader>
       <CardContent className="p-4">
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            void onSave({
+              dau: Math.max(1, dau),
+              operations: opsDraft,
+              retention_years: Math.max(1, retention),
+              p99_latency_ms: Math.max(1, p99),
+            })
+          }}
+          className="space-y-4"
+        >
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div className="space-y-1">
               <Label htmlFor="assump-dau" className="text-xs">
@@ -115,15 +115,9 @@ export function AssumptionsTable({
           </div>
 
           <div className="flex flex-wrap items-center gap-3 rounded-lg border bg-muted/30 px-3 py-2 text-xs">
-            <span>
-              Derived Avg RPS: <strong className="font-mono">{previewStats.avgRps}</strong>
-            </span>
-            <span>
-              Derived Peak RPS: <strong className="font-mono">{previewStats.peakRps}</strong>
-            </span>
-            <span>
-              Daily Storage Growth: <strong className="font-mono">{previewStats.dailyGb} GB/day</strong>
-            </span>
+            <span>Derived Avg RPS: <strong className="font-mono">{previewStats.avgRps}</strong></span>
+            <span>Derived Peak RPS: <strong className="font-mono">{previewStats.peakRps}</strong></span>
+            <span>Daily Storage Growth: <strong className="font-mono">{previewStats.dailyGb} GB/day</strong></span>
             <Badge variant="secondary">No LLM call</Badge>
           </div>
 
@@ -148,9 +142,7 @@ export function AssumptionsTable({
                       </td>
                       <td className="px-3 py-2">{op.actor}</td>
                       <td className="px-3 py-2">
-                        <Badge variant={op.kind === "write" ? "default" : "secondary"}>
-                          {op.kind}
-                        </Badge>
+                        <Badge variant={op.kind === "write" ? "default" : "secondary"}>{op.kind}</Badge>
                       </td>
                       <td className="px-3 py-2">
                         <Input
@@ -159,14 +151,9 @@ export function AssumptionsTable({
                           min={0.01}
                           aria-label={`Calls per day for ${op.id}`}
                           value={op.calls_per_user_per_day}
-                          onChange={(e) => {
-                            const val = Math.max(0.01, Number(e.target.value) || 0.01)
-                            setOpsDraft((prev) =>
-                              prev.map((item, i) =>
-                                i === idx ? { ...item, calls_per_user_per_day: val } : item
-                              )
-                            )
-                          }}
+                          onChange={(e) =>
+                            updateOp(idx, { calls_per_user_per_day: Math.max(0.01, Number(e.target.value) || 0.01) })
+                          }
                           className="h-7 w-24 text-xs"
                         />
                       </td>
@@ -177,14 +164,9 @@ export function AssumptionsTable({
                           min={0.1}
                           aria-label={`Payload KB for ${op.id}`}
                           value={op.payload_kb}
-                          onChange={(e) => {
-                            const val = Math.max(0.1, Number(e.target.value) || 0.1)
-                            setOpsDraft((prev) =>
-                              prev.map((item, i) =>
-                                i === idx ? { ...item, payload_kb: val } : item
-                              )
-                            )
-                          }}
+                          onChange={(e) =>
+                            updateOp(idx, { payload_kb: Math.max(0.1, Number(e.target.value) || 0.1) })
+                          }
                           className="h-7 w-24 text-xs"
                         />
                       </td>

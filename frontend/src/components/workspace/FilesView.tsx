@@ -1,13 +1,6 @@
 import * as React from "react"
-import {
-  ChevronRightIcon,
-  DownloadIcon,
-  FileIcon,
-  FolderIcon,
-  FolderTreeIcon,
-} from "lucide-react"
+import { DownloadIcon, FolderTreeIcon } from "lucide-react"
 
-import { Badge } from "@/components/ui/badge"
 import { Button, buttonVariants } from "@/components/ui/button"
 import {
   CodeBlock,
@@ -18,130 +11,14 @@ import {
   CodeBlockLine,
   CodeBlockTitle,
 } from "@/components/ui/code-block"
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible"
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
+import { Skeleton } from "@/components/ui/skeleton"
+import { buildFileTree, FileTreeNode } from "@/components/workspace/FileTreeNav"
 import { useHighlightedCode } from "@/hooks/use-highlighted-code"
 import { getProjectFilesZipUrl } from "@/lib/api"
 import { downloadTextFile } from "@/lib/presets"
-import type { ProjectFileItem, ProjectFilesResponse } from "@/types/arch"
-
-type TreeNode =
-  | { type: "file"; name: string; path: string; file: ProjectFileItem }
-  | { type: "folder"; name: string; path: string; children: TreeNode[] }
-
-function buildFileTree(files: ProjectFileItem[]): TreeNode[] {
-  interface MutableFolder {
-    name: string
-    path: string
-    folders: Record<string, MutableFolder>
-    files: ProjectFileItem[]
-  }
-  const root: MutableFolder = { name: "", path: "", folders: {}, files: [] }
-
-  for (const file of files) {
-    const parts = file.path.split("/").filter(Boolean)
-    let cur = root
-    for (let i = 0; i < parts.length - 1; i++) {
-      const seg = parts[i]
-      const nextPath = cur.path ? `${cur.path}/${seg}` : seg
-      if (!cur.folders[seg]) {
-        cur.folders[seg] = { name: seg, path: nextPath, folders: {}, files: [] }
-      }
-      cur = cur.folders[seg]
-    }
-    cur.files.push(file)
-  }
-
-  const toNodes = (folder: MutableFolder): TreeNode[] => {
-    const folderNodes: TreeNode[] = Object.values(folder.folders).map((sub) => ({
-      type: "folder",
-      name: sub.name,
-      path: sub.path,
-      children: toNodes(sub),
-    }))
-    const fileNodes: TreeNode[] = folder.files.map((f) => ({
-      type: "file",
-      name: f.name,
-      path: f.path,
-      file: f,
-    }))
-    return [...folderNodes, ...fileNodes]
-  }
-
-  return toNodes(root)
-}
-
-function FileTreeNode({
-  node,
-  selectedPath,
-  onSelect,
-}: {
-  node: TreeNode
-  selectedPath: string
-  onSelect: (path: string) => void
-}) {
-  if (node.type === "folder") {
-    return (
-      <Collapsible defaultOpen>
-        <CollapsibleTrigger
-          render={
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="group/button w-full justify-start gap-1.5 font-normal"
-            />
-          }
-        >
-          <ChevronRightIcon className="size-3.5 transition-transform group-aria-expanded/button:rotate-90" />
-          <FolderIcon className="size-3.5 text-muted-foreground" />
-          <span className="truncate">{node.name}</span>
-        </CollapsibleTrigger>
-        <CollapsibleContent>
-          <div className="ml-3 flex flex-col border-l pl-1">
-            {node.children.map((child) => (
-              <FileTreeNode
-                key={child.path}
-                node={child}
-                selectedPath={selectedPath}
-                onSelect={onSelect}
-              />
-            ))}
-          </div>
-        </CollapsibleContent>
-      </Collapsible>
-    )
-  }
-
-  const isSelected = node.path === selectedPath
-  return (
-    <Button
-      type="button"
-      variant={isSelected ? "secondary" : "ghost"}
-      size="sm"
-      onClick={() => onSelect(node.path)}
-      className="w-full justify-between gap-1.5 pl-6 font-mono text-xs font-normal"
-    >
-      <span className="flex min-w-0 items-center gap-1.5">
-        <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
-        <span className="truncate">{node.name}</span>
-      </span>
-      {node.file.status === "added" ? (
-        <Badge variant="default" className="px-1 text-[10px]">
-          A
-        </Badge>
-      ) : node.file.status === "changed" ? (
-        <Badge variant="secondary" className="px-1 text-[10px]">
-          M
-        </Badge>
-      ) : null}
-    </Button>
-  )
-}
+import type { ProjectFilesResponse } from "@/types/arch"
 
 export interface FilesViewProps {
   projectId: string
@@ -165,9 +42,7 @@ export function FilesView({
   const [treeSheetOpen, setTreeSheetOpen] = React.useState(false)
 
   const files = filesData?.files ?? []
-  const activeFile =
-    files.find((f) => f.path === selectedFilePath) ?? files[0] ?? null
-
+  const activeFile = files.find((f) => f.path === selectedFilePath) ?? files[0] ?? null
   const highlightedLines = useHighlightedCode(
     activeFile?.content ?? "",
     activeFile?.language ?? "text"
@@ -183,8 +58,8 @@ export function FilesView({
   if (loading && !filesData) {
     return (
       <div className="grid grid-cols-1 gap-4 md:grid-cols-[260px_minmax(0,1fr)]">
-        <div className="h-64 animate-pulse rounded-lg border bg-muted/30" />
-        <div className="h-96 animate-pulse rounded-lg border bg-muted/30" />
+        <Skeleton className="h-64 rounded-lg" />
+        <Skeleton className="h-96 rounded-lg" />
       </div>
     )
   }
@@ -202,9 +77,12 @@ export function FilesView({
 
   if (!filesData || files.length === 0) {
     return (
-      <div className="rounded-lg border p-6 text-sm text-muted-foreground">
-        No compiled files available for this version.
-      </div>
+      <Empty className="border">
+        <EmptyHeader>
+          <EmptyTitle>No compiled files</EmptyTitle>
+          <EmptyDescription>No compiled files available for this version.</EmptyDescription>
+        </EmptyHeader>
+      </Empty>
     )
   }
 
@@ -274,12 +152,10 @@ export function FilesView({
       </div>
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-[270px_minmax(0,1fr)]">
-        {/* Desktop File Tree */}
         <div className="hidden max-h-[620px] overflow-y-auto rounded-lg border bg-card p-2 md:block">
           {treeContent}
         </div>
 
-        {/* Mobile File Tree Sheet */}
         <Sheet open={treeSheetOpen} onOpenChange={setTreeSheetOpen}>
           <SheetContent side="left" className="w-[280px] overflow-y-auto p-4">
             <SheetHeader className="px-0 pt-0 pb-2">
@@ -289,7 +165,6 @@ export function FilesView({
           </SheetContent>
         </Sheet>
 
-        {/* Syntax-Highlighted Read-Only CodeBlock */}
         {activeFile ? (
           <CodeBlock className="max-h-[620px]">
             <CodeBlockHeader className="border-b pb-2.5">

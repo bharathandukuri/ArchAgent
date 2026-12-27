@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react"
+import { render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { createMemoryRouter, RouterProvider } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -404,19 +404,20 @@ describe("ArchAgent Studio AI Elements, Background Runs, and Workspace", () => {
 
     renderAt("/")
 
+    const main = screen.getByRole("main")
     await waitFor(() => {
-      expect(screen.getByText("URL Shortener")).toBeInTheDocument()
-      expect(screen.getByText("Chat Platform")).toBeInTheDocument()
+      expect(within(main).getByText("URL Shortener")).toBeInTheDocument()
+      expect(within(main).getByText("Chat Platform")).toBeInTheDocument()
     })
 
     // Filter to Failed / Interrupted
-    await user.click(screen.getByRole("button", { name: /Failed \/ Interrupted/i }))
-    expect(screen.queryByText("URL Shortener")).not.toBeInTheDocument()
-    expect(screen.getByText("Chat Platform")).toBeInTheDocument()
+    await user.click(screen.getByRole("tab", { name: /Failed \/ Interrupted/i }))
+    expect(within(main).queryByText("URL Shortener")).not.toBeInTheDocument()
+    expect(within(main).getByText("Chat Platform")).toBeInTheDocument()
 
     // Reset filter to All
-    await user.click(screen.getByRole("button", { name: /^All$/i }))
-    expect(screen.getByText("URL Shortener")).toBeInTheDocument()
+    await user.click(screen.getByRole("tab", { name: /^All$/i }))
+    expect(within(main).getByText("URL Shortener")).toBeInTheDocument()
 
     // Merge selected
     await user.click(screen.getByLabelText("Select URL Shortener for merge"))
@@ -427,7 +428,8 @@ describe("ArchAgent Studio AI Elements, Background Runs, and Workspace", () => {
       expect(screen.getByText("Projects merged")).toBeInTheDocument()
     })
 
-    await user.click(screen.getByRole("button", { name: "Rename URL Shortener" }))
+    await user.click(screen.getByRole("button", { name: "Actions for URL Shortener" }))
+    await user.click(await screen.findByRole("menuitem", { name: "Rename URL Shortener" }))
     const titleInput = screen.getByLabelText(/Project Title/i)
     await user.clear(titleInput)
     await user.type(titleInput, "Link Service")
@@ -436,7 +438,8 @@ describe("ArchAgent Studio AI Elements, Background Runs, and Workspace", () => {
       expect(screen.getByText("Project renamed")).toBeInTheDocument()
     })
 
-    await user.click(screen.getByRole("button", { name: "Delete Link Service" }))
+    await user.click(screen.getByRole("button", { name: "Actions for Link Service" }))
+    await user.click(await screen.findByRole("menuitem", { name: "Delete Link Service" }))
     await user.click(screen.getByRole("button", { name: /Confirm Delete/i }))
     await waitFor(() => {
       expect(screen.getByText("Project deleted")).toBeInTheDocument()
@@ -677,12 +680,15 @@ describe("ArchAgent Studio AI Elements, Background Runs, and Workspace", () => {
       expect(screen.getByText("Saved version v3")).toBeInTheDocument()
     })
 
-    await user.click(await screen.findByRole("button", { name: /API Gateway/i }))
+    await user.click(await screen.findByRole("button", { name: /^API Gateway/i }))
     expect(await screen.findByText(/Component: gateway/i)).toBeInTheDocument()
     await user.click(screen.getByRole("button", { name: /Save Edit/i }))
     await waitFor(() => {
       expect(screen.getByText("Saved direct edit as v4")).toBeInTheDocument()
     })
+
+    await user.click(screen.getByRole("tab", { name: "Overview" }))
+    expect(await screen.findByText("High-throughput URL shortening platform.")).toBeInTheDocument()
 
     await user.click(screen.getByRole("button", { name: /History/i }))
     await user.click(screen.getByRole("button", { name: /^Compare$/i }))
@@ -697,12 +703,15 @@ describe("ArchAgent Studio AI Elements, Background Runs, and Workspace", () => {
 
     await user.click(screen.getByRole("tab", { name: "Doc" }))
     await user.click(screen.getByRole("button", { name: /^Edit$/i }))
-    const editor = screen.getByRole("textbox", { name: /Markdown editor/i })
+    const editor = screen.getByRole("textbox", { name: /Markdown editor/i }) as HTMLTextAreaElement
+    await user.click(editor)
+    expect(editor).toHaveFocus()
     await user.type(editor, "\nScratch note")
-    expect(screen.getByText(/not saved to the server/i)).toBeInTheDocument()
+    expect(editor.value).toContain("Scratch note")
+    expect(await screen.findByText(/Local scratch edits/i)).toBeInTheDocument()
 
     await user.click(screen.getByRole("tab", { name: "Data" }))
-    expect(screen.getByText(/Discard unsaved document edits\?/i)).toBeInTheDocument()
+    expect(await screen.findByText(/Discard unsaved document edits\?/i)).toBeInTheDocument()
     await user.click(screen.getByRole("button", { name: /Leave & Discard/i }))
     await waitFor(() => {
       expect(screen.getByText(/PostgreSQL DDL/i)).toBeInTheDocument()
