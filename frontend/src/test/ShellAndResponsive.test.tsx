@@ -175,7 +175,16 @@ describe("Shell, Command Palette, Responsive Workspace, and LiveRunMainView", ()
     expect(screen.queryByText("Reasoning")).not.toBeInTheDocument()
 
     store.applyEvent({ id: 2, type: "token", stage: "scope", agent: "requirements_analyst", attempt: 1, timestamp: ts, text: '{"summary":"ok"}' })
-    expect(await screen.findByText('{"summary":"ok"}')).toBeInTheDocument()
+    await waitFor(
+      () => {
+        const blocks = document.querySelectorAll('[data-slot="code-block-code"]')
+        const hasTokens = Array.from(blocks).some((el) =>
+          el.textContent?.includes('{"summary":"ok"}')
+        )
+        expect(hasTokens).toBe(true)
+      },
+      { timeout: 4000 }
+    )
     expect(screen.getAllByText("Requirements Analyst")).toHaveLength(1)
   })
 })

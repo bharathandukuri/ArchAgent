@@ -67,16 +67,17 @@ export function ProjectCard({
   const recoverable = isRunRecoverable(effStatus) && Boolean(run)
 
   return (
-    <Card className="flex flex-col justify-between transition-colors hover:border-primary/40">
-      <CardHeader className="space-y-2 pb-2">
-        <div className="flex items-start justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2">
+    <Card className="flex min-w-0 flex-col justify-between transition-colors hover:border-primary/40">
+      <CardHeader className="min-w-0 space-y-2 overflow-hidden pb-2">
+        <div className="flex w-full min-w-0 items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
             <Checkbox
               aria-label={`Select ${project.title} for merge`}
               checked={selectedForMerge}
               onCheckedChange={() => onToggleSelect(project.id)}
+              className="shrink-0"
             />
-            <CardTitle className="min-w-0 text-base leading-snug">
+            <CardTitle className="min-w-0 flex-1 truncate text-base leading-snug">
               <Link to={`/projects/${project.id}`} className="block truncate hover:underline">
                 {project.title}
               </Link>

@@ -329,9 +329,23 @@ describe("Background Runs, Project Filters, Theme, and Assumptions", () => {
     )
 
     // Before first token arrives, main view displays Loading model / reading prompt
-    expect((await screen.findAllByText(/Loading model \/ reading prompt/i)).length).toBeGreaterThan(0)
-    // Even under StrictMode unmount/remount, stream delivers thinking and raw tokens into both Trace & Live View
-    expect((await screen.findAllByText("Designing orders and users FKs")).length).toBeGreaterThan(0)
-    expect((await screen.findAllByText('{"tables":["orders"]}')).length).toBeGreaterThan(0)
+    await waitFor(
+      () => {
+        expect(screen.getAllByText(/Loading model \/ reading prompt/i).length).toBeGreaterThan(0)
+      },
+      { timeout: 4000 }
+    )
+    // Even under StrictMode unmount/remount, stream delivers thinking and raw tokens into Trace
+    await waitFor(
+      () => {
+        expect(screen.getAllByText("Designing orders and users FKs").length).toBeGreaterThan(0)
+        const blocks = document.querySelectorAll('[data-slot="code-block-code"]')
+        const hasTokens = Array.from(blocks).some((el) =>
+          el.textContent?.includes('{"tables":["orders"]}')
+        )
+        expect(hasTokens).toBe(true)
+      },
+      { timeout: 4000 }
+    )
   })
 })

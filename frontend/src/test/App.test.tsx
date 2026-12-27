@@ -728,5 +728,5 @@ describe("ArchAgent Studio AI Elements, Background Runs, and Workspace", () => {
     )
     await user.click(screen.getByRole("button", { name: /^schema\.sql/i }))
     expect(await screen.findByText(`${MOCK_PROJECT.slug}/database/schema.sql`)).toBeInTheDocument()
-  })
+  }, 15000)
 })

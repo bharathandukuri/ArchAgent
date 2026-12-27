@@ -93,7 +93,7 @@ export function DiagramCanvas({ code, downloadName, renderError }: DiagramCanvas
             width: zoom === 1 ? "100%" : `${Math.round(zoom * 100)}%`,
             minWidth: "100%",
           }}
-          className="[&_svg]:h-auto [&_svg]:w-full"
+          className="[&_[data-slot=mermaid-diagram]_svg]:h-auto [&_[data-slot=mermaid-diagram]_svg]:w-full"
         >
           <MermaidRenderer
             code={code}

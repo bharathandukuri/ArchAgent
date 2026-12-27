@@ -139,7 +139,7 @@ export function AppSidebar() {
                           />
                           <span className="truncate">{proj.title}</span>
                           {proj.latest_version_num > 0 ? (
-                            <span className="ml-auto font-mono text-[10px] text-muted-foreground">
+                            <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground">
                               v{proj.latest_version_num}
                             </span>
                           ) : null}
