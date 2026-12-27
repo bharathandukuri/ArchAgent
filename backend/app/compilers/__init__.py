@@ -4,13 +4,14 @@ from app.compilers.mermaid_hld import compile_hld_mermaid
 from app.compilers.mermaid_sequence import compile_sequence_mermaid
 from app.compilers.openapi_compiler import compile_openapi_yaml
 from app.compilers.sql_compiler import compile_sql_ddl
+from app.schemas.diff import SpecDiff
 from app.schemas.spec import ArchitectureSpec, CompiledArtifacts
 
 
-def compile_all(spec: ArchitectureSpec) -> CompiledArtifacts:
+def compile_all(spec: ArchitectureSpec, highlight: SpecDiff | None = None) -> CompiledArtifacts:
     """Deterministically compile all output artifacts from canonical ArchitectureSpec."""
     nodes_by_id = {n.id: n for n in spec.hld.nodes}
-    hld_mermaid = compile_hld_mermaid(spec.hld)
+    hld_mermaid = compile_hld_mermaid(spec.hld, highlight=highlight)
     erd_mermaid = compile_erd_mermaid(spec.erd)
     sequence_diagrams = [
         compile_sequence_mermaid(flow, nodes_by_id=nodes_by_id)

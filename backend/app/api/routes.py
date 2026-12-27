@@ -17,6 +17,8 @@ from app.db.repository import ProjectRepository
 from app.db.session import get_db_session
 from app.llm.ollama_client import OllamaClient, OllamaUnavailableError
 from app.llm.pipeline import ArchPipeline, PipelineError, make_stream_event
+from app.schemas.diff import SpecDiff, compute_spec_diff
+from app.schemas.mutations import MutationBatch, MutationError, apply_mutations
 from app.schemas.sizing import recalculate_spec_assumptions
 from app.schemas.spec import (
     ArchitectureSpec,
@@ -25,6 +27,7 @@ from app.schemas.spec import (
     ScaleMetrics,
     UserGivenScale,
 )
+from app.validators.spec_validator import SpecValidationError, validate_architecture_spec
 
 router = APIRouter(prefix="/api")
 
@@ -47,6 +50,7 @@ class UpdateAssumptionsRequest(BaseModel):
 class RefineRequest(BaseModel):
     query: str = Field(min_length=2, max_length=4000)
     base_version_num: int | None = None
+    propose: bool = False
     model: str | None = None
 
 
@@ -54,7 +58,44 @@ class ScalePlanRequest(BaseModel):
     multiplier: int | None = Field(default=None, ge=2, le=1000)
     target_dau: int | None = Field(default=None, ge=1)
     base_version_num: int | None = None
+    propose: bool = False
     model: str | None = None
+
+
+class DirectEditRequest(BaseModel):
+    base_version_num: int | None = None
+    change_summary: str = Field(default="Direct manual edit", min_length=1, max_length=255)
+    operations: MutationBatch | None = None
+    spec: dict[str, Any] | None = None
+
+
+class AcceptProposalRequest(BaseModel):
+    base_version_num: int | None = None
+    user_prompt: str = Field(min_length=1, max_length=4000)
+    change_summary: str = Field(min_length=1, max_length=255)
+    spec: dict[str, Any]
+
+
+class RestoreVersionRequest(BaseModel):
+    version_num: int = Field(ge=1)
+
+
+class ProposalOut(BaseModel):
+    base_version_num: int
+    user_prompt: str
+    change_summary: str
+    answer: str
+    bottleneck: str | None = None
+    added_or_changed: list[str] = Field(default_factory=list)
+    diff: SpecDiff
+    proposed_spec: dict[str, Any]
+    artifacts: CompiledArtifacts
+
+
+class VersionDiffResponse(BaseModel):
+    from_version: int
+    to_version: int
+    diff: SpecDiff
 
 
 class MermaidRepairRequest(BaseModel):
@@ -730,6 +771,27 @@ async def refine_project_stream(
                 model=body.model,
                 on_event=on_event,
             )
+            if res.mutated and body.propose:
+                diff = compute_spec_diff(current_spec, res.spec)
+                proposal = ProposalOut(
+                    base_version_num=base_version.version_num,
+                    user_prompt=body.query,
+                    change_summary=res.change_summary or "Proposed refinement",
+                    answer=res.answer,
+                    diff=diff,
+                    proposed_spec=res.spec.model_dump(),
+                    artifacts=compile_all(res.spec, highlight=diff),
+                )
+                await on_event(
+                    make_stream_event(
+                        "complete",
+                        stage="refine",
+                        attempt=1,
+                        data={"mutated": True, "proposal": proposal.model_dump(mode="json")},
+                    )
+                )
+                return
+
             async with session_factory() as worker_session:
                 worker_repo = ProjectRepository(worker_session)
                 loaded_project = await worker_repo.get_project(project_id)
@@ -902,6 +964,29 @@ async def plan_project_scale_stream(
                 model=body.model,
                 on_event=on_event,
             )
+            if body.propose:
+                diff = compute_spec_diff(current_spec, res.spec)
+                proposal = ProposalOut(
+                    base_version_num=base_version.version_num,
+                    user_prompt=f"Plan for scale: {label}",
+                    change_summary=res.change_summary,
+                    answer=res.answer,
+                    bottleneck=res.bottleneck,
+                    added_or_changed=res.added_or_changed,
+                    diff=diff,
+                    proposed_spec=res.spec.model_dump(),
+                    artifacts=compile_all(res.spec, highlight=diff),
+                )
+                await on_event(
+                    make_stream_event(
+                        "complete",
+                        stage="scale_plan",
+                        attempt=1,
+                        data={"mutated": True, "proposal": proposal.model_dump(mode="json")},
+                    )
+                )
+                return
+
             async with session_factory() as worker_session:
                 worker_repo = ProjectRepository(worker_session)
                 loaded_project = await worker_repo.get_project(project_id)
@@ -951,6 +1036,140 @@ async def plan_project_scale_stream(
             await queue.put(None)
 
     return _sse_stream_with_disconnect(request, queue, worker())
+
+
+@router.post("/projects/{project_id}/accept-proposal", response_model=ProjectWorkspaceResponse)
+async def accept_proposal(
+    project_id: uuid.UUID,
+    body: AcceptProposalRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> ProjectWorkspaceResponse:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None or not project.versions:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    base_version = (
+        next((v for v in project.versions if v.version_num == body.base_version_num), None)
+        if body.base_version_num is not None
+        else project.versions[-1]
+    )
+    if base_version is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Base version not found")
+
+    try:
+        parsed_spec = ArchitectureSpec.model_validate(body.spec)
+        validate_architecture_spec(parsed_spec)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+    new_version = await repo.add_version(
+        project=project,
+        parent_version=base_version,
+        user_prompt=body.user_prompt,
+        spec=parsed_spec,
+        change_summary=body.change_summary,
+    )
+    reloaded = await repo.get_project(project_id)
+    assert reloaded is not None
+    return _build_workspace_response(reloaded, new_version)
+
+
+@router.post("/projects/{project_id}/direct-edit", response_model=ProjectWorkspaceResponse)
+async def direct_edit_project(
+    project_id: uuid.UUID,
+    body: DirectEditRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> ProjectWorkspaceResponse:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None or not project.versions:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    base_version = (
+        next((v for v in project.versions if v.version_num == body.base_version_num), None)
+        if body.base_version_num is not None
+        else project.versions[-1]
+    )
+    if base_version is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Base version not found")
+
+    current_spec = ArchitectureSpec.model_validate(base_version.arch_spec)
+    try:
+        if body.operations is not None:
+            updated_spec = apply_mutations(current_spec, body.operations)
+            summary = body.operations.change_summary
+        elif body.spec is not None:
+            updated_spec = ArchitectureSpec.model_validate(body.spec)
+            summary = body.change_summary
+        else:
+            raise ValueError("Provide either 'operations' or 'spec'")
+        validate_architecture_spec(updated_spec)
+    except (MutationError, SpecValidationError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+    new_version = await repo.add_version(
+        project=project,
+        parent_version=base_version,
+        user_prompt=f"Direct edit: {summary}",
+        spec=updated_spec,
+        change_summary=summary,
+    )
+    reloaded = await repo.get_project(project_id)
+    assert reloaded is not None
+    return _build_workspace_response(reloaded, new_version)
+
+
+@router.post("/projects/{project_id}/restore", response_model=ProjectWorkspaceResponse)
+async def restore_project_version(
+    project_id: uuid.UUID,
+    body: RestoreVersionRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> ProjectWorkspaceResponse:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None or not project.versions:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    target_v = next((v for v in project.versions if v.version_num == body.version_num), None)
+    if target_v is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Version not found")
+
+    restored_spec = ArchitectureSpec.model_validate(target_v.arch_spec)
+    new_version = await repo.add_version(
+        project=project,
+        parent_version=target_v,
+        user_prompt=f"Restored v{target_v.version_num}",
+        spec=restored_spec,
+        change_summary=f"Restored from v{target_v.version_num}",
+    )
+    reloaded = await repo.get_project(project_id)
+    assert reloaded is not None
+    return _build_workspace_response(reloaded, new_version)
+
+
+@router.get("/projects/{project_id}/diff", response_model=VersionDiffResponse)
+async def diff_project_versions(
+    project_id: uuid.UUID,
+    from_v: int,
+    to_v: int,
+    session: AsyncSession = Depends(get_db_session),
+) -> VersionDiffResponse:
+    repo = ProjectRepository(session)
+    project = await repo.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    v_from = next((v for v in project.versions if v.version_num == from_v), None)
+    v_to = next((v for v in project.versions if v.version_num == to_v), None)
+    if v_from is None or v_to is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Version not found")
+
+    diff = compute_spec_diff(
+        ArchitectureSpec.model_validate(v_from.arch_spec),
+        ArchitectureSpec.model_validate(v_to.arch_spec),
+    )
+    return VersionDiffResponse(from_version=from_v, to_version=to_v, diff=diff)
 
 
 @router.post("/mermaid/repair", response_model=MermaidRepairResponse)

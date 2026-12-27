@@ -51,6 +51,97 @@ export interface SpecVersionSummary {
   created_at: string
 }
 
+export interface HLDNode {
+  id: string
+  label: string
+  kind:
+    | "client"
+    | "cdn"
+    | "gateway"
+    | "service"
+    | "database"
+    | "cache"
+    | "queue"
+    | "object_store"
+    | "worker"
+    | "external"
+  technology: string
+  layer: "edge" | "compute" | "async" | "data"
+  responsibilities: string[]
+  justification?: string
+}
+
+export interface HLDEdge {
+  source: string
+  target: string
+  protocol: string
+  label: string
+  async_flow?: boolean
+}
+
+export interface ColumnSpec {
+  name: string
+  type: string
+  nullable?: boolean
+  primary_key?: boolean
+  unique?: boolean
+  description?: string
+}
+
+export interface ForeignKeySpec {
+  column: string
+  references_table: string
+  references_column: string
+}
+
+export interface TableSpec {
+  name: string
+  description?: string
+  columns: ColumnSpec[]
+  foreign_keys: ForeignKeySpec[]
+  indexes: string[][]
+}
+
+export interface EndpointSpec {
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
+  path: string
+  summary: string
+  auth?: string
+  request_schema?: Record<string, string>
+  response_schema?: Record<string, string>
+  status_codes?: number[]
+  operation_ids?: string[]
+}
+
+export interface SequenceStep {
+  actor_from: string
+  actor_to: string
+  message: string
+  is_async?: boolean
+  is_return?: boolean
+}
+
+export interface SequenceFlow {
+  name: string
+  description: string
+  steps: SequenceStep[]
+}
+
+export interface ArchSpecData {
+  title?: string
+  summary?: string
+  actors?: string[]
+  operations?: OperationSpec[]
+  scale_metrics?: ScaleMetrics
+  hld?: { nodes: HLDNode[]; edges: HLDEdge[] }
+  erd?: { tables: TableSpec[] }
+  lld?: { flows: SequenceFlow[] }
+  api?: { base_path?: string; endpoints: EndpointSpec[] }
+  tradeoffs?: string[]
+  risks?: string[]
+  [key: string]: unknown
+}
+
 export interface SpecVersion {
   id: string
   project_id: string
@@ -58,7 +149,7 @@ export interface SpecVersion {
   parent_version_id: string | null
   user_prompt: string
   scale_metrics: ScaleMetrics
-  arch_spec: Record<string, unknown>
+  arch_spec: ArchSpecData
   change_summary: string
   created_at: string
 }
@@ -85,6 +176,36 @@ export interface ProjectWorkspaceResponse {
   artifacts: CompiledArtifacts
 }
 
+export interface SpecDiff {
+  added_nodes: string[]
+  changed_nodes: string[]
+  removed_nodes: string[]
+  added_tables: string[]
+  changed_tables: string[]
+  removed_tables: string[]
+  added_endpoints: string[]
+  changed_endpoints: string[]
+  removed_endpoints: string[]
+  scale_changes: string[]
+}
+
+export interface ProposalOut {
+  base_version_num: number
+  user_prompt: string
+  change_summary: string
+  answer: string
+  bottleneck?: string | null
+  added_or_changed: string[]
+  diff: SpecDiff
+  proposed_spec: ArchSpecData
+  artifacts: CompiledArtifacts
+}
+
+export interface ProposalStreamResult {
+  mutated: true
+  proposal: ProposalOut
+}
+
 export interface RefineResponse extends ProjectWorkspaceResponse {
   mutated: boolean
   answer: string
@@ -93,6 +214,32 @@ export interface RefineResponse extends ProjectWorkspaceResponse {
 export interface ScalePlanResponse extends RefineResponse {
   bottleneck: string
   added_or_changed: string[]
+}
+
+export type RefineStreamResult = RefineResponse | ProposalStreamResult
+export type ScalePlanStreamResult = ScalePlanResponse | ProposalStreamResult
+
+export interface VersionDiffResponse {
+  from_version: number
+  to_version: number
+  diff: SpecDiff
+}
+
+export type MutationOp =
+  | { op: "upsert_node"; node: HLDNode }
+  | { op: "remove_node"; node_id: string }
+  | { op: "add_edge"; edge: HLDEdge }
+  | { op: "remove_edge"; source: string; target: string }
+  | { op: "upsert_table"; table: TableSpec }
+  | { op: "remove_table"; table_name: string }
+  | { op: "upsert_endpoint"; endpoint: EndpointSpec }
+  | { op: "remove_endpoint"; method: EndpointSpec["method"]; path: string }
+  | { op: "upsert_sequence_flow"; flow: SequenceFlow }
+  | { op: "remove_sequence_flow"; name: string }
+
+export interface MutationBatch {
+  change_summary: string
+  operations: MutationOp[]
 }
 
 export interface HealthStatus {

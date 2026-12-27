@@ -1,13 +1,17 @@
 import type {
+  ArchSpecData,
   HealthStatus,
+  MutationBatch,
   OperationSpec,
   ProjectMatch,
   ProjectSummary,
   ProjectWorkspaceResponse,
   RefineResponse,
+  RefineStreamResult,
   ScaleMetrics,
-  ScalePlanResponse,
+  ScalePlanStreamResult,
   StreamEvent,
+  VersionDiffResponse,
 } from "@/types/arch"
 
 async function handleJson<T>(res: Response): Promise<T> {
@@ -194,17 +198,22 @@ export async function refineProject(
 
 export async function refineProjectStream(
   projectId: string,
-  payload: { query: string; base_version_num?: number; model?: string | null },
-  onEvent: (event: StreamEvent<RefineResponse>) => void,
+  payload: {
+    query: string
+    base_version_num?: number
+    propose?: boolean
+    model?: string | null
+  },
+  onEvent: (event: StreamEvent<RefineStreamResult>) => void,
   signal?: AbortSignal
-): Promise<RefineResponse> {
+): Promise<RefineStreamResult> {
   const res = await fetch(`/api/projects/${projectId}/refine/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
     signal,
   })
-  return consumeSseStream<RefineResponse>(res, onEvent)
+  return consumeSseStream<RefineStreamResult>(res, onEvent)
 }
 
 export async function planProjectScaleStream(
@@ -213,18 +222,74 @@ export async function planProjectScaleStream(
     multiplier?: number
     target_dau?: number
     base_version_num?: number
+    propose?: boolean
     model?: string | null
   },
-  onEvent: (event: StreamEvent<ScalePlanResponse>) => void,
+  onEvent: (event: StreamEvent<ScalePlanStreamResult>) => void,
   signal?: AbortSignal
-): Promise<ScalePlanResponse> {
+): Promise<ScalePlanStreamResult> {
   const res = await fetch(`/api/projects/${projectId}/plan-scale/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
     signal,
   })
-  return consumeSseStream<ScalePlanResponse>(res, onEvent)
+  return consumeSseStream<ScalePlanStreamResult>(res, onEvent)
+}
+
+export async function acceptProposal(
+  projectId: string,
+  payload: {
+    base_version_num?: number
+    user_prompt: string
+    change_summary: string
+    spec: ArchSpecData
+  }
+): Promise<ProjectWorkspaceResponse> {
+  const res = await fetch(`/api/projects/${projectId}/accept-proposal`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })
+  return handleJson<ProjectWorkspaceResponse>(res)
+}
+
+export async function directEditProject(
+  projectId: string,
+  payload: {
+    base_version_num?: number
+    change_summary?: string
+    operations?: MutationBatch
+    spec?: ArchSpecData
+  }
+): Promise<ProjectWorkspaceResponse> {
+  const res = await fetch(`/api/projects/${projectId}/direct-edit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })
+  return handleJson<ProjectWorkspaceResponse>(res)
+}
+
+export async function restoreProjectVersion(
+  projectId: string,
+  versionNum: number
+): Promise<ProjectWorkspaceResponse> {
+  const res = await fetch(`/api/projects/${projectId}/restore`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ version_num: versionNum }),
+  })
+  return handleJson<ProjectWorkspaceResponse>(res)
+}
+
+export async function diffProjectVersions(
+  projectId: string,
+  fromV: number,
+  toV: number
+): Promise<VersionDiffResponse> {
+  const res = await fetch(`/api/projects/${projectId}/diff?from_v=${fromV}&to_v=${toV}`)
+  return handleJson<VersionDiffResponse>(res)
 }
 
 export async function updateAssumptions(

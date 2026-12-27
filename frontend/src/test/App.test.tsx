@@ -35,7 +35,7 @@ vi.mock("@/components/markdown-preview", () => ({
 }))
 
 import { routeConfig } from "@/App"
-import type { ProjectSummary, ProjectWorkspaceResponse, RefineResponse } from "@/types/arch"
+import type { ProjectSummary, ProjectWorkspaceResponse, ProposalOut } from "@/types/arch"
 
 const MOCK_PROJECT: ProjectSummary = {
   id: "11111111-1111-1111-1111-111111111111",
@@ -66,7 +66,55 @@ const MOCK_WORKSPACE_V1: ProjectWorkspaceResponse = {
       availability_sla: "99.95%",
       assumed_fields: ["retention_years"],
     },
-    arch_spec: { summary: "High-throughput URL shortening platform." },
+    arch_spec: {
+      summary: "High-throughput URL shortening platform.",
+      operations: [
+        {
+          id: "resolve_url",
+          name: "Resolve URL",
+          actor: "Visitor",
+          kind: "read",
+          calls_per_user_per_day: 20,
+          payload_kb: 1,
+        },
+      ],
+      hld: {
+        nodes: [
+          {
+            id: "gateway",
+            label: "API Gateway",
+            kind: "gateway",
+            technology: "Nginx",
+            layer: "edge",
+            responsibilities: ["Rate limit"],
+          },
+        ],
+        edges: [],
+      },
+      erd: {
+        tables: [
+          {
+            name: "urls",
+            description: "Short URL mappings",
+            columns: [{ name: "id", type: "bigint", primary_key: true }],
+            foreign_keys: [],
+            indexes: [],
+          },
+        ],
+      },
+      api: {
+        base_path: "/api/v1",
+        endpoints: [
+          {
+            method: "GET",
+            path: "/{code}",
+            summary: "Redirect short URL",
+            auth: "none",
+            operation_ids: ["resolve_url"],
+          },
+        ],
+      },
+    },
     change_summary: "Initial architecture",
     created_at: "2026-12-27T04:00:00Z",
   },
@@ -86,7 +134,7 @@ const MOCK_WORKSPACE_V1: ProjectWorkspaceResponse = {
     sequence_diagrams: [
       {
         name: "Resolve Short URL",
-        description: "Cache-aside redirect",
+        description: "Redirect flow",
         code: "sequenceDiagram\n  client->>gateway: GET /abc",
       },
     ],
@@ -113,7 +161,7 @@ function renderAt(initialEntry: string) {
   return render(<RouterProvider router={router} />)
 }
 
-describe("ArchAgent Studio Router, Pages, and UX", () => {
+describe("ArchAgent Studio Unified Workspace, Proposals, and Direct Edits", () => {
   beforeEach(() => {
     vi.restoreAllMocks()
     window.localStorage.clear()
@@ -121,7 +169,7 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
     document.documentElement.classList.remove("dark")
   })
 
-  it("shows empty state with 3 example prompts, preserves prompt on error, and opens overview", async () => {
+  it("shows empty state with 3 example prompts, preserves prompt on error, and opens workspace", async () => {
     const user = userEvent.setup()
     let genCalls = 0
 
@@ -138,10 +186,7 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
           })
         )
       }
-      if (url === "/api/projects") {
-        return new Response(JSON.stringify([]))
-      }
-      if (url === "/api/projects/match") {
+      if (url === "/api/projects" || url === "/api/projects/match") {
         return new Response(JSON.stringify([]))
       }
       if (url === "/api/projects/generate/stream") {
@@ -178,7 +223,6 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
       expect(screen.getByText(/Start your first architecture/i)).toBeInTheDocument()
     })
 
-    // Theme toggle remembers choice in localStorage
     await user.click(screen.getByRole("button", { name: /Switch to dark theme/i }))
     expect(document.documentElement.classList.contains("dark")).toBe(true)
     expect(window.localStorage.getItem("archagent-theme")).toBe("dark")
@@ -187,7 +231,6 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
     const textarea = (await screen.findByLabelText(/Requirements & Scale Numbers/i)) as HTMLTextAreaElement
     expect(textarea.value).toContain("URL shortener")
 
-    // First generation fails -> prompt is preserved and Retry button recovers
     await user.click(screen.getByRole("button", { name: /Generate Architecture/i }))
     await waitFor(() => {
       expect(screen.getAllByText("Ollama unavailable").length).toBeGreaterThanOrEqual(1)
@@ -203,7 +246,7 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
     expect(screen.getAllByText("calculated").length).toBeGreaterThan(0)
   })
 
-  it("supports search, rename, delete with confirmation, and toasts on /", async () => {
+  it("supports duplicate match prompt on /new and merge/rename/delete on /", async () => {
     const user = userEvent.setup()
     let projectsList: ProjectSummary[] = [
       MOCK_PROJECT,
@@ -245,7 +288,7 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
         projectsList = [projectsList[0]]
         return new Response(JSON.stringify({ ...MOCK_WORKSPACE_V1, project: projectsList[0] }))
       }
-      throw new Error(`Unexpected fetch: ${url} (${init?.method ?? "GET"})`)
+      throw new Error(`Unexpected fetch: ${url}`)
     })
     vi.stubGlobal("fetch", fetchMock)
 
@@ -256,7 +299,6 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
       expect(screen.getByText("Chat Platform")).toBeInTheDocument()
     })
 
-    // Select both projects and confirm merge
     await user.click(screen.getByLabelText("Select URL Shortener for merge"))
     await user.click(screen.getByLabelText("Select Chat Platform for merge"))
     await user.click(screen.getByRole("button", { name: /Merge Selected \(2\)/i }))
@@ -284,7 +326,7 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
     })
   })
 
-  it("supports diagram zoom/fit/copy, unsaved edit blocker, and refine on /projects/:id/:option?v=2", async () => {
+  it("supports workspace tabs, proposals (Accept/Discard), direct edits, history compare/restore, compact logs, and unsaved Doc blocker", async () => {
     const user = userEvent.setup()
     const v2Workspace: ProjectWorkspaceResponse = {
       ...MOCK_WORKSPACE_V1,
@@ -302,13 +344,84 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
         },
       ],
     }
-    const refineResp: RefineResponse = {
-      ...v2Workspace,
-      mutated: false,
-      answer: "Redis reduces Postgres hot-key load.",
+
+    const sampleProposal: ProposalOut = {
+      base_version_num: 2,
+      user_prompt: "Plan for scale: 10x",
+      change_summary: "10x scale with Redis",
+      answer: "Added Redis cache for 10x read traffic.",
+      bottleneck: "Primary DB saturated at 15,000 RPS",
+      added_or_changed: ["Added redis_cache"],
+      diff: {
+        added_nodes: ["redis_cache"],
+        changed_nodes: [],
+        removed_nodes: [],
+        added_tables: [],
+        changed_tables: [],
+        removed_tables: [],
+        added_endpoints: [],
+        changed_endpoints: [],
+        removed_endpoints: [],
+        scale_changes: ["dau: 1000000 -> 10000000"],
+      },
+      proposed_spec: {
+        ...MOCK_WORKSPACE_V1.version.arch_spec,
+        hld: {
+          nodes: [
+            ...(MOCK_WORKSPACE_V1.version.arch_spec.hld?.nodes ?? []),
+            {
+              id: "redis_cache",
+              label: "Redis Cache",
+              kind: "cache",
+              technology: "Redis",
+              layer: "data",
+              responsibilities: ["Cache hot URLs"],
+              justification: "Handles 15,000 RPS read spike",
+            },
+          ],
+          edges: [],
+        },
+      },
+      artifacts: {
+        ...MOCK_WORKSPACE_V1.artifacts,
+        hld_mermaid: "flowchart TD\n  client --> gateway\n  class redis_cache added;",
+      },
     }
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const v3Workspace: ProjectWorkspaceResponse = {
+      ...v2Workspace,
+      project: { ...MOCK_PROJECT, latest_version_num: 3 },
+      version: { ...v2Workspace.version, version_num: 3, change_summary: "10x scale with Redis" },
+      versions: [
+        ...v2Workspace.versions,
+        {
+          id: "44444444-4444-4444-4444-444444444444",
+          version_num: 3,
+          parent_version_id: "33333333-3333-3333-3333-333333333333",
+          user_prompt: "Plan for scale: 10x",
+          change_summary: "10x scale with Redis",
+          created_at: "2026-12-27T04:07:00Z",
+        },
+      ],
+    }
+    const v4Workspace: ProjectWorkspaceResponse = {
+      ...v3Workspace,
+      project: { ...MOCK_PROJECT, latest_version_num: 4 },
+      version: { ...v3Workspace.version, version_num: 4, change_summary: "Edited component gateway" },
+      versions: [
+        ...v3Workspace.versions,
+        {
+          id: "55555555-5555-5555-5555-555555555555",
+          version_num: 4,
+          parent_version_id: "44444444-4444-4444-4444-444444444444",
+          user_prompt: "Direct edit",
+          change_summary: "Edited component gateway",
+          created_at: "2026-12-27T04:08:00Z",
+        },
+      ],
+    }
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url === "/api/health") {
         return new Response(
@@ -321,115 +434,137 @@ describe("ArchAgent Studio Router, Pages, and UX", () => {
           })
         )
       }
-      if (url === `/api/projects/${MOCK_PROJECT.id}/versions/2` || url === `/api/projects/${MOCK_PROJECT.id}/versions/3` || url === `/api/projects/${MOCK_PROJECT.id}/versions/4`) {
+      if (url === `/api/projects/${MOCK_PROJECT.id}/versions/2`) {
         return new Response(JSON.stringify(v2Workspace))
+      }
+      if (url === `/api/projects/${MOCK_PROJECT.id}/versions/3`) {
+        return new Response(JSON.stringify(v3Workspace))
+      }
+      if (url === `/api/projects/${MOCK_PROJECT.id}/versions/4`) {
+        return new Response(JSON.stringify(v4Workspace))
       }
       if (url === "/api/mermaid/repair") {
         return new Response(JSON.stringify({ repaired_code: "flowchart TD\n  client --> fixed" }))
-      }
-      if (url.endsWith("/refine/stream")) {
-        const ts = "2026-12-27T04:06:00Z"
-        return new Response(
-          makeSseStream([
-            { type: "stage_start", stage: "refine", attempt: 1, timestamp: ts, message: "Evaluating..." },
-            { type: "stage_done", stage: "refine", attempt: 1, timestamp: ts, duration_ms: 150, prompt_tokens: 30, output_tokens: 10 },
-            { type: "complete", stage: "refine", attempt: 1, timestamp: ts, data: refineResp },
-          ]),
-          { status: 200, headers: { "Content-Type": "text/event-stream" } }
-        )
       }
       if (url.endsWith("/plan-scale/stream")) {
         const ts = "2026-12-27T04:07:00Z"
         return new Response(
           makeSseStream([
             { type: "stage_start", stage: "scale_plan", attempt: 1, timestamp: ts, message: "Planning 10x..." },
+            { type: "token", stage: "scale_plan", attempt: 1, timestamp: ts, text: '{"bottleneck":"db"}' },
             { type: "stage_done", stage: "scale_plan", attempt: 1, timestamp: ts, duration_ms: 150, prompt_tokens: 40, output_tokens: 20 },
             {
               type: "complete",
               stage: "scale_plan",
               attempt: 1,
               timestamp: ts,
-              data: {
-                ...v2Workspace,
-                mutated: true,
-                answer: "Added read replica for 10x reads.",
-                bottleneck: "Primary DB saturated at 15,000 RPS",
-                added_or_changed: ["Added postgres_replica for 15,000 RPS read traffic"],
-                version: { ...v2Workspace.version, version_num: 4, change_summary: "10x scale" },
-              },
+              data: { mutated: true, proposal: sampleProposal },
             },
           ]),
           { status: 200, headers: { "Content-Type": "text/event-stream" } }
         )
       }
-      if (url.endsWith("/assumptions")) {
+      if (url.endsWith("/accept-proposal")) {
+        return new Response(JSON.stringify(v3Workspace))
+      }
+      if (url.endsWith("/direct-edit") && init?.method === "POST") {
+        return new Response(JSON.stringify(v4Workspace))
+      }
+      if (url.includes("/diff?from_v=")) {
         return new Response(
           JSON.stringify({
-            ...v2Workspace,
-            version: {
-              ...v2Workspace.version,
-              version_num: 3,
-              scale_metrics: { ...v2Workspace.version.scale_metrics, dau: 2000000 },
+            from_version: 1,
+            to_version: 2,
+            diff: {
+              added_nodes: ["redis_cache"],
+              changed_nodes: [],
+              removed_nodes: [],
+              added_tables: [],
+              changed_tables: [],
+              removed_tables: [],
+              added_endpoints: [],
+              changed_endpoints: [],
+              removed_endpoints: [],
+              scale_changes: [],
             },
           })
         )
+      }
+      if (url.endsWith("/restore")) {
+        return new Response(JSON.stringify(v4Workspace))
       }
       throw new Error(`Unexpected fetch: ${url}`)
     })
     vi.stubGlobal("fetch", fetchMock)
 
+    // Legacy route redirects seamlessly to unified workspace with ?tab=hld&v=2
     renderAt(`/projects/${MOCK_PROJECT.id}/hld?v=2`)
 
     await waitFor(() => {
       expect(screen.getByTestId("mermaid-hld-diagram")).toHaveTextContent("client --> gateway")
     })
 
-    // Zoom controls on DiagramCanvas
+    // Zoom controls & AI repair
     await user.click(screen.getByRole("button", { name: /Zoom in diagram/i }))
     expect(screen.getByText("120%")).toBeInTheDocument()
     await user.click(screen.getByRole("button", { name: /Fit diagram/i }))
     expect(screen.getByText("100%")).toBeInTheDocument()
 
-    // Repair HLD
     await user.click(screen.getByRole("button", { name: /Fix Syntax with AI/i }))
     await waitFor(() => {
       expect(screen.getByTestId("mermaid-hld-diagram")).toHaveTextContent("client --> fixed")
     })
 
-    // Edit Design Doc -> unsaved edits banner & navigation blocker
-    await user.click(screen.getByRole("button", { name: "Design Doc" }))
+    // Plan for 10x creates a Pending Proposal without saving, logs collapsed by default
+    await user.click(screen.getByRole("button", { name: "Plan for 10x" }))
+    await waitFor(() => {
+      expect(screen.getByText("Pending Proposal")).toBeInTheDocument()
+    })
+    expect(screen.getByText(/Bottleneck: Primary DB saturated at 15,000 RPS/i)).toBeInTheDocument()
+    expect(screen.getByText("+ Node: redis_cache")).toBeInTheDocument()
+    // Raw output is collapsed by default; expanding shows token output
+    expect(screen.queryByText('{"bottleneck":"db"}')).not.toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: /Raw output/i }))
+    expect(screen.getByText('{"bottleneck":"db"}')).toBeInTheDocument()
+
+    // Accept proposal -> creates v3
+    await user.click(screen.getByRole("button", { name: /^Accept$/i }))
+    await waitFor(() => {
+      expect(screen.getByText("Saved version v3")).toBeInTheDocument()
+    })
+
+    // Clicking a component lets user Ask AI or Save Direct Edit without LLM call
+    await user.click(await screen.findByRole("button", { name: /API Gateway/i }))
+    expect(await screen.findByText(/Component: gateway/i)).toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: /Save Edit/i }))
+    await waitFor(() => {
+      expect(screen.getByText("Saved direct edit as v4")).toBeInTheDocument()
+    })
+
+    // Version Timeline Compare + Restore
+    await user.click(screen.getByRole("button", { name: /History/i }))
+    await user.click(screen.getByRole("button", { name: /^Compare$/i }))
+    await waitFor(() => {
+      expect(screen.getByText("+ node:redis_cache")).toBeInTheDocument()
+    })
+    const restoreButtons = screen.getAllByRole("button", { name: /Restore/i })
+    await user.click(restoreButtons[restoreButtons.length - 1])
+    await waitFor(() => {
+      expect(screen.getByText(/Restored v1 as v4/i)).toBeInTheDocument()
+    })
+
+    // Switch to Doc tab -> unsaved edits guard on navigation
+    await user.click(screen.getByRole("tab", { name: "Doc" }))
     await user.click(screen.getByRole("button", { name: /^Edit$/i }))
     const editor = screen.getByRole("textbox", { name: /Markdown editor/i })
-    await user.type(editor, "\nLocal-only note")
-
+    await user.type(editor, "\nScratch note")
     expect(screen.getByText(/not saved to the server/i)).toBeInTheDocument()
 
-    // Attempting to navigate triggers unsaved edits dialog
-    await user.click(screen.getByRole("button", { name: "Refine" }))
-    expect(screen.getByText(/Leave with unsaved document edits\?/i)).toBeInTheDocument()
+    await user.click(screen.getByRole("tab", { name: "Data" }))
+    expect(screen.getByText(/Discard unsaved document edits\?/i)).toBeInTheDocument()
     await user.click(screen.getByRole("button", { name: /Leave & Discard/i }))
-
     await waitFor(() => {
-      expect(screen.getByLabelText(/Refinement query/i)).toBeInTheDocument()
-    })
-
-    // Assumptions view recalculates without LLM call
-    await user.click(screen.getByRole("button", { name: "Assumptions" }))
-    expect(await screen.findByText(/Traffic Assumptions & Derived Numbers/i)).toBeInTheDocument()
-    const dauInput = screen.getByLabelText(/DAU/i)
-    await user.clear(dauInput)
-    await user.type(dauInput, "2000000")
-    await user.click(screen.getByRole("button", { name: /Recalculate & Save Version/i }))
-    await waitFor(() => {
-      expect(screen.getByText("Recalculated → v3")).toBeInTheDocument()
-    })
-
-    // Plan for Scale (10x) on Refine view
-    await user.click(screen.getByRole("button", { name: "Refine" }))
-    const tenXBtn = await screen.findByRole("button", { name: "10x" })
-    await user.click(tenXBtn)
-    await waitFor(() => {
-      expect(screen.getByText(/Bottleneck: Primary DB saturated at 15,000 RPS/i)).toBeInTheDocument()
+      expect(screen.getByText(/PostgreSQL DDL/i)).toBeInTheDocument()
     })
   })
 })

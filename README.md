@@ -4,15 +4,14 @@ Software architecture generator that turns natural-language requirements and sca
 
 ## Architecture & Flow
 
-- **Single Source of Truth (`ArchitectureSpec`):** Local Ollama (`stream: true`) produces a strict Pydantic JSON spec across small, grammar-constrained stages (`scope` → `hld` → `erd` → `lld` → `api` → `narrative`), with dynamic JSON-schema `enum` constraints preventing cross-diagram hallucinations.
-- **Live SSE Streaming Logs:** Generation (`/api/projects/generate/stream`) and refinement (`/api/projects/{id}/refine/stream`) stream structured events (`stage_start`, batched `token`s every ~100 ms, `validation_error`, `retry`, `stage_done` with duration & token counts, `complete`, `error`) into a collapsible session log panel with Cancel, Copy, and Clear controls. Client disconnects cancel in-flight background tasks cleanly.
-- **Deterministic Compilers:** HLD/Sequence/ERD Mermaid diagrams, quoted PostgreSQL DDL (tables first, composite PKs, deferred `ALTER TABLE` foreign keys), OpenAPI 3.1 YAML (with declared path parameters), and the Markdown ADR (with KaTeX sizing math) are compiled on the fly from `arch_spec`.
-- **Lean Postgres Storage:** Stores `projects` and `spec_versions` in PostgreSQL 16.
-- **Multi-Page React Router UI:**
-  - `/` — Projects gallery with search, rename/delete confirmation, and 3 example prompts when empty.
-  - `/new` — Prompt intake (preserved on failure), collapsible scale overrides, and live stream log panel.
-  - `/projects/:id` — Project overview with summary, scale numbers (marking assumed defaults), version selector (`?v=`), and option cards.
-  - `/projects/:id/<option>?v=<n>` — Full-width views (`design-doc`, `hld`, `sequence`, `database`, `api-spec`, `refine`, `versions`) with breadcrumbs, zoom/fit/copy/SVG export, and browser-only unsaved edit warnings.
+- **Single Source of Truth (`ArchitectureSpec`):** Local Ollama (`stream: true`) produces a strict Pydantic JSON spec across small, grammar-constrained stages (`scope` → `operations` → `hld` → `erd` → `lld` → `api` → `narrative`), with dynamic JSON-schema `enum` constraints preventing cross-diagram hallucinations.
+- **Data-Driven Sizing & Simple-First Scaling:** Users do not need to provide scale numbers. An `operations` stage identifies actors, core read/write operations, and an app-specific `proposed_dau`, while Python computes RPS, read/write ratios, and storage growth. Every value is tagged `given`, `assumed`, or `calculated`. Every cache, queue, or worker must state the numeric metric that justifies it, and **Plan for scale** (`10x`, `100x`, custom DAU) explains bottlenecks and added infrastructure.
+- **Live SSE Streaming Logs:** Generation (`/api/projects/generate/stream`), regeneration (`/api/projects/{id}/regenerate/stream`), scale planning (`/api/projects/{id}/plan-scale/stream`), and refinement (`/api/projects/{id}/refine/stream`) stream structured events (`stage_start`, batched `token`s, `validation_error`, `retry`, `stage_done`, `complete`, `error`). In the workspace, logs collapse into a single progress line and expand on demand.
+- **Deterministic Compilers:** HLD (with diff highlighting for proposals), Sequence/ERD Mermaid diagrams, quoted PostgreSQL DDL (tables first, composite PKs, deferred `ALTER TABLE` foreign keys), OpenAPI 3.1 YAML (with path parameters), and the Markdown ADR are compiled on the fly from `arch_spec`.
+- **Unified Project Workspace & Safe Modification:**
+  - `/` — Projects gallery with search, duplicate-project multi-select merge (one atomic transaction preserving parent history), rename/delete confirmation, and 3 example prompts when empty.
+  - `/new` — Prompt intake (preserved on error), duplicate-project prompt ("Add as a new version of X" vs "Create a separate project"), collapsible scale overrides, and live stream logs.
+  - `/projects/:id?tab=<tab>&v=<n>` — Unified workspace with center tabs (`HLD`, `Flows`, `Data`, `API`, `Assumptions`, `Doc`), always-visible AI assistant panel (mobile bottom sheet), quick actions (`Add caching`, `Plan for 10x`, `Plan for 100x`, `Regenerate`), **proposals** with visual diffs (`Accept` / `Discard`), click-to-edit **direct edits** (nodes, tables, endpoints, assumptions — zero LLM cost, server-validated), and a **version timeline** supporting version comparison (`/diff`) and non-destructive restore (`/restore`).
 
 ## Services
 

@@ -10,6 +10,7 @@ import type { StageLog } from "@/types/arch"
 export interface StreamLogPanelProps {
   stages: StageLog[]
   isStreaming: boolean
+  compact?: boolean
   onCancel?: () => void
   onClear: () => void
   onCopy?: (text: string) => void
@@ -17,13 +18,15 @@ export interface StreamLogPanelProps {
 
 const STAGE_LABELS: Record<string, string> = {
   scope: "1. Scope & Numbers",
-  hld: "2. High-Level Design (HLD)",
-  erd: "3. Database Schema (ERD)",
-  lld: "4. Sequence Flows (LLD)",
-  api: "5. API Specification",
-  narrative: "6. Trade-offs & Risks",
-  compiling: "7. Compile Artifacts",
+  operations: "2. Operations & Workload",
+  hld: "3. High-Level Design (HLD)",
+  erd: "4. Database Schema (ERD)",
+  lld: "5. Sequence Flows (LLD)",
+  api: "6. API Specification",
+  narrative: "7. Trade-offs & Risks",
+  compiling: "8. Compile Artifacts",
   refine: "Refine / Critique",
+  scale_plan: "Plan for Scale",
   system: "System",
 }
 
@@ -38,15 +41,21 @@ function formatElapsed(stage: StageLog, nowMs: number): string {
 export function StreamLogPanel({
   stages,
   isStreaming,
+  compact = false,
   onCancel,
   onClear,
   onCopy,
 }: StreamLogPanelProps) {
+  const [expanded, setExpanded] = React.useState(!compact)
   const [collapsed, setCollapsed] = React.useState<Record<string, boolean>>({})
   const [nowMs, setNowMs] = React.useState(() => Date.now())
   const [autoScroll, setAutoScroll] = React.useState(true)
   const [copied, setCopied] = React.useState(false)
   const scrollRef = React.useRef<HTMLDivElement>(null)
+
+  React.useEffect(() => {
+    setExpanded(!compact)
+  }, [compact])
 
   React.useEffect(() => {
     if (!isStreaming) return
@@ -83,63 +92,118 @@ export function StreamLogPanel({
     return null
   }
 
+  const latestStage = stages[stages.length - 1]
+  const doneCount = stages.filter((s) => s.status === "done").length
+  const totalElapsedMs = stages.reduce((acc, s) => {
+    if (s.durationMs !== undefined) return acc + s.durationMs
+    return acc + Math.max(0, (s.endedAtMs ?? nowMs) - s.startedAtMs)
+  }, 0)
+
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between gap-2 border-b pb-2.5">
-        <CardTitle className="flex items-center gap-2 text-sm">
-          <Terminal className="size-4" />
-          LLM Stream Logs
-        </CardTitle>
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs"
+        >
+          {expanded ? (
+            <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+          ) : (
+            <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+          )}
+          <Terminal className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="truncate font-medium">
+            {latestStage
+              ? STAGE_LABELS[latestStage.stage] ?? latestStage.stage
+              : "Starting LLM pipeline..."}
+          </span>
+          <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+            {stages.length > 0 ? `${doneCount}/${stages.length}` : "0/0"} ·{" "}
+            {(totalElapsedMs / 1000).toFixed(1)}s
+          </span>
+          <Badge
+            variant={
+              latestStage?.status === "error"
+                ? "destructive"
+                : isStreaming
+                  ? "outline"
+                  : "secondary"
+            }
+            className="shrink-0 text-[10px]"
+          >
+            {isStreaming ? latestStage?.status ?? "running" : latestStage?.status ?? "done"}
+          </Badge>
+        </button>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {!autoScroll ? (
-            <Button
-              type="button"
-              size="xs"
-              variant="ghost"
-              onClick={() => {
-                setAutoScroll(true)
-                if (scrollRef.current) {
-                  scrollRef.current.scrollTop = scrollRef.current.scrollHeight
-                }
-              }}
-            >
-              Follow
-            </Button>
-          ) : null}
-
+        <div className="flex items-center gap-1.5">
           {isStreaming && onCancel ? (
             <Button type="button" size="xs" variant="destructive" onClick={onCancel}>
               <Square className="size-3" />
               Cancel
             </Button>
           ) : null}
-
           <Button
             type="button"
             size="xs"
-            variant="outline"
-            disabled={stages.length === 0}
-            onClick={() => void handleCopy()}
+            variant="ghost"
+            onClick={() => setExpanded((v) => !v)}
           >
-            <Copy className="size-3" />
-            {copied ? "Copied" : "Copy"}
-          </Button>
-
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            disabled={stages.length === 0 || isStreaming}
-            onClick={onClear}
-          >
-            <Eraser className="size-3" />
-            Clear
+            {expanded ? "Hide logs" : "Raw output"}
           </Button>
         </div>
-      </CardHeader>
+      </div>
 
-      <CardContent className="p-0">
+      {expanded ? (
+        <>
+          <CardHeader className="flex flex-row items-center justify-between gap-2 border-t border-b py-2">
+            <CardTitle className="flex items-center gap-2 text-xs">
+              LLM Stream Logs
+            </CardTitle>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {!autoScroll ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    setAutoScroll(true)
+                    if (scrollRef.current) {
+                      scrollRef.current.scrollTop = scrollRef.current.scrollHeight
+                    }
+                  }}
+                >
+                  Follow
+                </Button>
+              ) : null}
+
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={stages.length === 0}
+                onClick={() => void handleCopy()}
+              >
+                <Copy className="size-3" />
+                {copied ? "Copied" : "Copy"}
+              </Button>
+
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={stages.length === 0 || isStreaming}
+                onClick={onClear}
+              >
+                <Eraser className="size-3" />
+                Clear
+              </Button>
+            </div>
+          </CardHeader>
+
+          <CardContent className="p-0">
         <div
           ref={scrollRef}
           onScroll={handleScroll}
@@ -239,6 +303,8 @@ export function StreamLogPanel({
           })}
         </div>
       </CardContent>
+        </>
+      ) : null}
     </Card>
   )
 }

@@ -1,6 +1,7 @@
 from collections import defaultdict
 
 from app.compilers.mermaid_sanitizer import sanitize_mermaid_id, sanitize_mermaid_label
+from app.schemas.diff import SpecDiff
 from app.schemas.spec import HLDSpec
 
 LAYER_TITLES = {
@@ -27,7 +28,7 @@ def _node_shape(safe_id: str, label: str, tech: str, kind: str) -> str:
     return f'{safe_id}["{full_label}"]'
 
 
-def compile_hld_mermaid(hld: HLDSpec) -> str:
+def compile_hld_mermaid(hld: HLDSpec, highlight: SpecDiff | None = None) -> str:
     """Compile HLDSpec into a layered Mermaid flowchart TD diagram."""
     lines: list[str] = ["flowchart TD"]
 
@@ -54,5 +55,13 @@ def compile_hld_mermaid(hld: HLDSpec) -> str:
         )
         arrow = "-.->" if edge.async_flow else "-->"
         lines.append(f"  {src} {arrow}|{edge_text}| {dst}")
+
+    if highlight is not None and (highlight.added_nodes or highlight.changed_nodes):
+        lines.append("  classDef added fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d;")
+        lines.append("  classDef changed fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12;")
+        for nid in highlight.added_nodes:
+            lines.append(f"  class {sanitize_mermaid_id(nid)} added;")
+        for nid in highlight.changed_nodes:
+            lines.append(f"  class {sanitize_mermaid_id(nid)} changed;")
 
     return "\n".join(lines)
